@@ -4,7 +4,7 @@ use crate::nmrs::{ANKLE, CLAVICLE, ELBOW, HIP, KNEE, NECK, SHOULDER, SPINE};
 use crate::nmshot::Ctx;
 use bevy_math::Vec3;
 
-pub static MESSAGES: [Message; 7] = [
+pub static MESSAGES: [Message; 8] = [
     Message { name: "teeter", params: &[
         Param { name: "edgeLeft", kind: Kind::Vec3, used: true, doc: "one end of the drop's edge (both zero: 0.5 m in front of his feet, 1 m wide)" },
         Param { name: "edgeRight", kind: Kind::Vec3, used: true, doc: "its other end" },
@@ -177,6 +177,16 @@ pub static MESSAGES: [Message; 7] = [
         Param { name: "useRollBoneCompensation", kind: Kind::Bool, used: false, doc: "(not done)" },
         Param { name: "useTwister", kind: Kind::Bool, used: true, doc: "the spine twists toward the heading (true)" },
     ] },
+    Message { name: "kneel", params: &[
+        Param { name: "stiffness", kind: Kind::Float, used: true, doc: "muscles while she kneels (9)" },
+        Param { name: "damping", kind: Kind::Float, used: true, doc: "their damping (0.8)" },
+        Param { name: "dropTime", kind: Kind::Float, used: true, doc: "s from standing to her knees (0.5)" },
+        Param { name: "holdTime", kind: Kind::Float, used: true, doc: "s on her knees before she topples; 0: until stopped (2)" },
+        Param { name: "sit", kind: Kind::Float, used: true, doc: "0 kneeling upright, 1 sitting back on her heels (0.3)" },
+        Param { name: "slump", kind: Kind::Float, used: true, doc: "how far her back and head hang forward, 0 to 1 (0.4)" },
+        Param { name: "fallDirection", kind: Kind::Vec3, used: true, doc: "the way she topples (zero: forward)" },
+        Param { name: "fallTime", kind: Kind::Float, used: true, doc: "s the topple takes before the behaviour ends (1.2)" },
+    ] },
 ];
 
 pub fn build(name: &str, p: &mut P) -> Option<Result<Box<dyn Extra>, Error>> {
@@ -191,6 +201,7 @@ pub fn build(name: &str, p: &mut P) -> Option<Result<Box<dyn Extra>, Error>> {
         "balancerCollisionsReaction" => b(Collide::new(p)),
         "injuredOnGround" => b(Injured::new(p)),
         "learnedCrawl" => b(Crawl::new(p)),
+        "kneel" => b(Kneel::new(p)),
         _ => None,
     }
 }
@@ -990,8 +1001,9 @@ impl Extra for Injured {
         c.ch.set_stiffness(3.0, 0.6, "fb", None);
         for i in 0..2 {
             if !self.pedalling {
-                c.ch.set_relative(HIP[i], 0, -0.6 * g);
-                c.ch.set_relative(KNEE[i], 0, 0.7 * g);
+                // positive hip flexes thighs up toward chest; negative knee bends the knees
+                c.ch.eff[HIP[i]].desired[0] = 0.9 * g;
+                c.ch.eff[KNEE[i]].desired[0] = -1.6 * g;
             }
         }
         for &j in &SPINE {
@@ -1053,7 +1065,7 @@ impl Extra for Injured {
     }
 }
 
-const DOWN: f32 = 1.0;
+const DOWN: f32 = 0.25;
 
 pub struct Crawl {
     k: (f32, f32),
@@ -1062,6 +1074,7 @@ pub struct Crawl {
     yaw: f32,
     twister: bool,
     t: f32,
+    floor_z: f32,
     best: (f32, f32),
     out: Vec<String>,
     over: bool,
@@ -1072,7 +1085,7 @@ impl Crawl {
         let _ = (p.b("bLearn", false)?, p.i("numFrames2Learn", 0)?, p.i("animIndex", 0)?, p.b("learnFromAnimPlayback", false)?,
                  p.i("inputSequenceSize", 0)?, p.b("useSpine3Thing", false)?, p.b("useRollBoneCompensation", false)?);
         Ok(Crawl { k: (p.f("stiffness", 10.0)?, p.f("damping", 0.6)?), speed: p.f("speed", 0.8)?, target: p.v("targetPosition", Vec3::ZERO)?,
-                   yaw: p.f("yawOffset", 0.0)?, twister: p.b("useTwister", true)?, t: 0.0, best: (f32::MAX, 0.0), out: vec![],
+                   yaw: p.f("yawOffset", 0.0)?, twister: p.b("useTwister", true)?, t: 0.0, floor_z: f32::NAN, best: (f32::MAX, 0.0), out: vec![],
                    over: false })
     }
 }
@@ -1081,20 +1094,26 @@ impl Extra for Crawl {
     fn tick(&mut self, c: &mut Ctx, dt: f32) {
         let pelvis = c.b.part(0).m.d;
         let front = flat(c.b.part(NECK[1] + 1).m.d - pelvis);
+        let local_floor = [2, 3, 5, 6, 16, 20].iter().map(|&k| c.b.part(k).m.d.z).fold(f32::INFINITY, f32::min) - 0.05;
         if self.t == 0.0 {
             self.out.push("bodyBalance start=false".into());
+            self.floor_z = local_floor;
+        } else if local_floor.is_finite() {
+            self.floor_z += (local_floor - self.floor_z) * (dt * 4.0).min(1.0);
         }
         self.t += dt;
         let w = weight(c);
         c.ch.set_stiffness(self.k.0, self.k.1, "fb", None);
         for (k, h) in [(0, 0.5), (CHEST, 0.45)] {
             let p = c.b.part(k);
-            c.out.force(k, Vec3::Z * ((h - p.m.d.z) * w * 4.0 - p.v.z * w * 0.4).clamp(0.0, w * 0.5));
+            let target_z = self.floor_z + h;
+            c.out.force(k, Vec3::Z * ((target_z - p.m.d.z) * w * 4.0 - p.v.z * w * 0.4).clamp(0.0, w * 0.5));
         }
         if self.t < DOWN {
             for i in 0..2 {
-                c.ch.set_relative(HIP[i], 0, -0.5);
-                c.ch.set_relative(KNEE[i], 0, 0.7);
+                c.ch.eff[HIP[i]].desired[0] = 0.65;
+                c.ch.eff[HIP[i]].desired[1] = -0.2;
+                c.ch.eff[KNEE[i]].desired[0] = -1.15;
                 c.ch.set_relative(SHOULDER[i], 0, -0.6);
             }
             return;
@@ -1130,8 +1149,10 @@ impl Extra for Crawl {
             let reach = c.b.part(arm.p[0]).m.d + heading * (0.3 * a.sin()) - Vec3::Z * (0.55 - 0.12 * a.cos().max(0.0));
             crate::nmdbm::limb_ik(c.b, c.ch, arm.e[1], arm.e[2], arm.p[0], arm.p[3], reach, 0.0, 0.0, 1.0 - 2.0 * i as f32, 1.0,
                                   Vec3::ZERO, None);
-            c.ch.set_relative(HIP[i], 0, -0.5 + 0.4 * l.sin());
-            c.ch.set_relative(KNEE[i], 0, 0.6 + 0.3 * l.cos());
+            let pull = 0.5 + 0.5 * l.sin();
+            c.ch.eff[HIP[i]].desired[0] = 0.1 + 1.15 * pull;   // extend back to push off (+0.1) .. pull knee forward (+1.25)
+            c.ch.eff[HIP[i]].desired[1] = -0.35 * pull;         // abduct knee outward as it draws up so it clears the floor
+            c.ch.eff[KNEE[i]].desired[0] = -0.3 - 1.65 * pull;  // straighten on push-off (-0.3) .. bend deeply on pull (-1.95)
         }
         let turn = front.cross(heading).z.clamp(-1.0, 1.0);
         if self.twister {
@@ -1153,3 +1174,106 @@ impl Extra for Crawl {
     }
 }
 
+
+/// Dying on her feet, the knees go: she sinks onto them (her pelvis held up by a lift as the crawl's, over her knees, her
+/// back over her pelvis), stays there hanging forward for holdTime, then topples (fallDirection) as the strength goes.
+pub struct Kneel {
+    k: (f32, f32),
+    drop: f32,
+    hold: f32,
+    sit: f32,
+    slump: f32,
+    fall: Vec3,
+    fall_time: f32,
+    t: f32,
+    z0: f32,
+    floor_z: f32,
+    torso: f32,
+    anchor: Vec3,
+    toppled: f32,
+    out: Vec<String>,
+}
+
+impl Kneel {
+    fn new(p: &mut P) -> Result<Kneel, Error> {
+        Ok(Kneel { k: (p.f("stiffness", 9.0)?, p.f("damping", 0.8)?), drop: p.f("dropTime", 0.5)?.max(0.05), hold: p.f("holdTime", 2.0)?.max(0.0),
+                   sit: p.f("sit", 0.3)?.clamp(0.0, 1.0), slump: p.f("slump", 0.4)?.clamp(0.0, 1.0), fall: p.v("fallDirection", Vec3::ZERO)?,
+                   fall_time: p.f("fallTime", 1.2)?.max(0.1), t: 0.0, z0: 0.0, floor_z: 0.0, torso: 0.0, anchor: Vec3::ZERO, toppled: -1.0, out: vec![] })
+    }
+}
+
+impl Extra for Kneel {
+    fn tick(&mut self, c: &mut Ctx, dt: f32) {
+        let pelvis = c.b.part(0);
+        let chest = c.b.part(CHEST);
+        let front = flat((c.b.part(CLAVICLE[0] + 1).m.d - c.b.part(CLAVICLE[1] + 1).m.d).cross(Vec3::Z));
+        if self.t == 0.0 {
+            self.out.push("bodyBalance start=false".into());
+            self.out.push("#say kneel dropping".into());
+            self.z0 = pelvis.m.d.z;
+            self.floor_z = c.b.part(3).m.d.z.min(c.b.part(6).m.d.z) - 0.05;
+            self.torso = (chest.m.d.z - pelvis.m.d.z).max(0.2);
+            // her knees land where she is going: a little along the way she moves
+            self.anchor = pelvis.m.d + Vec3::new(c.vel.x, c.vel.y, 0.0) * 0.25;
+        }
+        self.t += dt;
+        let w = weight(c);
+        let flat3 = |v: Vec3| Vec3::new(v.x, v.y, 0.0);
+        let cap = |v: Vec3, m: f32| if v.length() > m { v.normalize_or_zero() * m } else { v };
+        if self.hold > 0.0 && self.toppled < 0.0 && self.t >= self.drop + self.hold {
+            self.toppled = 0.0;
+            if self.fall == Vec3::ZERO {
+                self.fall = front;
+            }
+            self.fall = flat(self.fall);
+            self.out.push("#say kneel toppling".into());
+        }
+        if self.toppled >= 0.0 {
+            // the strength goes: the muscles fade, the lift lets go, a lean takes her over
+            self.toppled += dt;
+            let f = (1.0 - self.toppled / 0.6).max(0.25);
+            c.ch.set_stiffness(self.k.0 * f, self.k.1, "fb", None);
+            let lift = (1.0 - self.toppled / 0.3).max(0.0);
+            if lift > 0.0 {
+                c.out.force(0, Vec3::Z * (w * 0.4 * lift));
+            }
+            if self.toppled < 0.35 {
+                c.out.force(CHEST, self.fall * (w * 0.2));
+            }
+            return;
+        }
+        let u = (self.t / self.drop).min(1.0);
+        let e = u * u * (3.0 - 2.0 * u);
+        c.ch.set_stiffness(self.k.0, self.k.1, "fb", None);
+        c.ch.set_stiffness(self.k.0 * 0.4, 1.0, "ua", None);  // her arms hang
+        for i in 0..2 {
+            c.ch.eff[HIP[i]].desired[0] = (0.15 + 0.85 * self.sit) * e;
+            c.ch.eff[KNEE[i]].desired[0] = -0.35 - (1.35 + 0.65 * self.sit) * e;
+            c.ch.eff[ANKLE[i]].set_stiffness(2.0, 1.0, None);
+        }
+        for &j in &SPINE {
+            c.ch.set_relative(j, 0, 0.25 * self.slump);
+        }
+        for &j in &NECK {
+            c.ch.set_relative(j, 0, 0.5 * self.slump);
+        }
+        // the pelvis comes down to kneeling height above the local floor and stays there, over where her knees go
+        let stand_h = (self.z0 - self.floor_z).clamp(0.5, 1.5);
+        let hk = self.floor_z + stand_h * (0.58 - 0.22 * self.sit);
+        let h = self.z0 + (hk - self.z0) * e;
+        c.out.force(0, Vec3::Z * ((h - pelvis.m.d.z) * w * 8.0 - pelvis.v.z * w * 1.2).clamp(0.0, w * 0.95));
+        c.out.force(0, cap(flat3(self.anchor - pelvis.m.d) * (w * 3.0) - flat3(pelvis.v) * (w * 0.6), w * 0.3));
+        let over = flat3(pelvis.m.d) + front * (0.12 * self.slump);
+        c.out.force(CHEST, cap((over - flat3(chest.m.d)) * (w * 3.0) - flat3(chest.v) * (w * 0.6), w * 0.35));
+        let hc = pelvis.m.d.z + self.torso * (0.95 - 0.15 * self.slump);
+        c.out.force(CHEST, Vec3::Z * ((hc - chest.m.d.z) * w * 3.0 - chest.v.z * w * 0.4).clamp(0.0, w * 0.35));
+    }
+
+    fn lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.out)
+    }
+
+    fn done(&self) -> bool {
+        self.toppled >= self.fall_time
+    }
+}
