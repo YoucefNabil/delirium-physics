@@ -1609,6 +1609,15 @@ impl Ragdoll {
         for (_, held) in self.held.iter_mut().enumerate().filter(|&(i, _)| pose[i].is_some() || self.fresh) {
             held.clear();
         }
+        let other_aabbs: Vec<(Vec3, Vec3, Vec3, Vec3, f32, Vec3, bool)> = if others.is_empty() {
+            Vec::new()
+        } else {
+            others.iter().map(|&(o0, o1, or, ov, doll)| {
+                let (a, b) = (o0 - o, o1 - o);
+                let pad = Vec3::splat(or);
+                (a.min(b) - pad, a.max(b) + pad, a, b, or, ov, doll)
+            }).collect()
+        };
         for (i, p) in build.parts.iter().enumerate().filter(|&(i, _)| pose[i].is_none() && !self.fresh) {
             let (b, tm) = (&self.bodies[i], turns[i]);
             let x = b.x - self.bound_off;
@@ -1777,13 +1786,22 @@ impl Ragdoll {
             if acc.2 > 0.0 {
                 self.hit[i] = Some((acc.0 / acc.2, (acc.1 / acc.2).normalize_or_zero(), acc.3));
             }
-            for &(o0, o1, or, ov, doll) in others {
+            if !other_aabbs.is_empty() {
                 let axis = tm * Vec3::Y * p.half;
-                let (here, there) = nearest(b.x - axis, b.x + axis, o0 - o, o1 - o);
-                let (gap, room) = (here - there, p.radius + or);
-                let dist = gap.length();
-                if dist < room && dist > 1e-5 {
-                    hits.push((i, here, gap / dist, (dist - room) * if doll { 0.5 } else { 1.0 }, part_friction(p) * 0.75, ov, PART_ELASTICITY * PART_ELASTICITY, None));
+                let (p0, p1) = (b.x - axis, b.x + axis);
+                let pad = Vec3::splat(p.radius);
+                let (pmin, pmax) = (p0.min(p1) - pad, p0.max(p1) + pad);
+                for &(omin, omax, a, b, or, ov, doll) in &other_aabbs {
+                    if pmax.cmplt(omin).any() || pmin.cmpgt(omax).any() {
+                        continue;
+                    }
+                    let (here, there) = nearest(p0, p1, a, b);
+                    let (gap, room) = (here - there, p.radius + or);
+                    let dist2 = gap.length_squared();
+                    if dist2 < room * room && dist2 > 1e-10 {
+                        let dist = dist2.sqrt();
+                        hits.push((i, here, gap / dist, (dist - room) * if doll { 0.5 } else { 1.0 }, part_friction(p) * 0.75, ov, PART_ELASTICITY * PART_ELASTICITY, None));
+                    }
                 }
             }
         }

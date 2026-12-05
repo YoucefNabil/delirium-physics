@@ -567,7 +567,8 @@ pub unsafe extern "C" fn nm_agent_set_others(a: *mut NmAgent, caps: *const f32, 
         return fail(NM_E_ARG, "nm_agent_set_others: bad array");
     }
     let f = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(caps, count as usize * 11) } };
-    a.others = f.chunks(11).map(|c| (Vec3::new(c[0], c[1], c[2]), Vec3::new(c[3], c[4], c[5]), c[6].max(0.0), Vec3::new(c[7], c[8], c[9]), c[10] != 0.0)).collect();
+    a.others.clear();
+    a.others.extend(f.chunks_exact(11).map(|c| (Vec3::new(c[0], c[1], c[2]), Vec3::new(c[3], c[4], c[5]), c[6].max(0.0), Vec3::new(c[7], c[8], c[9]), c[10] != 0.0)));
     0
 }
 
