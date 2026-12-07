@@ -45,10 +45,22 @@ namespace Delirium
         public static extern void nm_world_destroy(IntPtr w);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_world_add_mesh(IntPtr w, float[] positions, int vertices, uint[] triangles, int count, byte[] materials);
+        /// <summary>Adds or replaces a keyed mesh chunk in world `w` (for streaming cells / dynamic world patches without rebuilding the whole world).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_world_set_mesh(IntPtr w, ulong id, float[] positions, int vertices, uint[] triangles, int count, byte[] materials);
+        /// <summary>Removes a keyed mesh chunk added with `nm_world_set_mesh`.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_world_remove_mesh(IntPtr w, ulong id);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_world_add_floor(IntPtr w, float x, float y, float z, float half);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_world_set_boxes(IntPtr w, float[] boxes, int count);
+        /// <summary>Sets per-box angular velocities (rad/s, `count` x 3 floats) for dynamic boxes previously set via `nm_world_set_boxes`.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_world_set_box_spins(IntPtr w, float[] spins, int count);
+        /// <summary>Sets solid static box walls (`count` x 10 floats: centre xyz, quat xyzw, half-extents xyz). Blocks fast bodies from either side without counting as moving obstacles or car hits. `count` 0 clears.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_world_set_walls(IntPtr w, float[] walls, int count);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_set_surface(int material, float friction, float elasticity);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
@@ -131,6 +143,12 @@ namespace Delirium
         public static extern int nm_agent_set_part_states(IntPtr a, float[] states, int parts);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_agent_set_incoming_transforms(IntPtr a, float[] transforms, int parts);
+        /// <summary>Continuously blends masked joints toward the last `nm_agent_set_incoming_transforms` pose after behaviours on every substep (e.g. mask `"ub"` to muscle upper body back into animation stance while `bodyBalance` keeps balancing legs). `weight &lt;= 0` turns it off; `stiffness &gt; 0` blends joint stiffness toward that target (`0` keeps behaviour stiffness).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_agent_set_active_pose(IntPtr a, [MarshalAs(UnmanagedType.LPUTF8Str)] string mask, float weight, float stiffness);
+        /// <summary>RMS joint-angle error (radians) between the agent's current pose and `incoming` on `mask` (null: full body). Returns `&lt; 0` on invalid agent.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern float nm_agent_pose_error(IntPtr a, [MarshalAs(UnmanagedType.LPUTF8Str)] string mask);
         /// <summary>The pose the agent's muscles and balance hold (its "zero pose"), from every part's world transform (7 floats each: position, quaternion xyzw). By default it is the build's own pose; a host game sets its animation's pose here, once or every frame, so the body keeps that posture instead of the build's.</summary>
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_agent_set_zero_pose(IntPtr a, float[] transforms, int parts);
@@ -146,6 +164,9 @@ namespace Delirium
         public static extern int nm_agent_get_part_ext_torques(IntPtr a, float[] @out, int parts);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_agent_get_part_contact(IntPtr a, int i);
+        /// <summary>Supplies actual host physics surface contact flags for FOLLOW mode (1 byte per part: non-zero = touching ground/wall). When called before `nm_agent_step`, FOLLOW mode uses these directly instead of probing Delirium's triangle mesh.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_agent_set_part_contacts(IntPtr a, byte[] flags, int parts);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_agent_get_com(IntPtr a, float[] pos, float[] vel);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
@@ -204,6 +225,19 @@ namespace Delirium
         public static extern int nm_agent_get_param(IntPtr a, [MarshalAs(UnmanagedType.LPUTF8Str)] string message, [MarshalAs(UnmanagedType.LPUTF8Str)] string param, float[] @out);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_agent_get_param_string(IntPtr a, [MarshalAs(UnmanagedType.LPUTF8Str)] string message, [MarshalAs(UnmanagedType.LPUTF8Str)] string param, byte[] buf, int len);
+        /// <summary>Sends a message formatted as text (`"highFall start=true bodyStiffness=12"`).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_msg_send_text(IntPtr a, IntPtr w, [MarshalAs(UnmanagedType.LPUTF8Str)] string line);
+        /// <summary>Scales every muscle's strength on this agent (1 = default; &gt;1 for heavy/armored/boss NPCs, &lt;1 for weak ones).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_agent_set_strength(IntPtr a, float strength);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern float nm_agent_get_strength(IntPtr a);
+        /// <summary>When on (1), queued impulses follow a part moved by `nm_agent_set_part_state[s]` instead of levering around its old position.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_set_carry_pushes(int on);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int nm_agent_is_high_falling(IntPtr a);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int nm_agent_is_balancing(IntPtr a);
         /// <summary>The balancer's stepping foot: 0 none, 1 left, 2 right; -1 when not balancing.</summary>

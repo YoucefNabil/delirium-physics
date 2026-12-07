@@ -120,27 +120,49 @@ fn outside(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> i32 {
 
 #[derive(Default)]
 struct Simplex {
-    w: Vec<Vec3>,
-    p: Vec<Vec3>,
-    q: Vec<Vec3>,
+    w: [Vec3; 4],
+    p: [Vec3; 4],
+    q: [Vec3; 4],
+    age: [u32; 4],
+    len: usize,
     last: Option<Vec3>,
-    age: Vec<u32>,
     v: Vec3,
     p1: Vec3,
     p2: Vec3,
 }
 
 impl Simplex {
+    fn push(&mut self, w: Vec3, p: Vec3, q: Vec3, age: u32) {
+        let i = self.len;
+        self.w[i] = w;
+        self.p[i] = p;
+        self.q[i] = q;
+        self.age[i] = age;
+        self.len = i + 1;
+    }
     fn has(&self, w: Vec3) -> bool {
-        let tol = self.w.iter().map(|x| x.length_squared()).fold(1.0f32, f32::max).sqrt() * 0.001;
+        let ws = &self.w[..self.len];
+        let tol = ws.iter().map(|x| x.length_squared()).fold(1.0f32, f32::max).sqrt() * 0.001;
         let near = |x: Vec3| (x - w).abs().cmple(Vec3::splat(tol)).all();
-        self.w.iter().any(|&x| near(x)) || self.last.is_some_and(near)
+        ws.iter().any(|&x| near(x)) || self.last.is_some_and(near)
     }
     fn comb(&mut self, bary: &[f32]) {
+        let n = bary.len();
+        let mut order = [0usize, 1, 2, 3];
+        let ord = &mut order[..n];
+        // insertion sort on <= 4 elements (stable, zero-alloc, exact age order)
+        for i in 1..n {
+            let key = ord[i];
+            let ka = self.age[key];
+            let mut j = i;
+            while j > 0 && self.age[ord[j - 1]] > ka {
+                ord[j] = ord[j - 1];
+                j -= 1;
+            }
+            ord[j] = key;
+        }
         let (mut p1, mut p2) = (Vec3::ZERO, Vec3::ZERO);
-        let mut order: Vec<usize> = (0..bary.len()).collect();
-        order.sort_by_key(|&i| self.age[i]);
-        for i in order {
+        for &i in ord.iter() {
             p1 += self.p[i] * bary[i];
             p2 += self.q[i] * bary[i];
         }
@@ -148,16 +170,18 @@ impl Simplex {
     }
     fn reduce(&mut self, used: &[bool]) {
         for i in (0..used.len()).rev() {
-            if i < self.w.len() && !used[i] {
-                self.w.swap_remove(i);
-                self.p.swap_remove(i);
-                self.q.swap_remove(i);
-                self.age.swap_remove(i);
+            if i < self.len && !used[i] {
+                self.len -= 1;
+                let last = self.len;
+                self.w[i] = self.w[last];
+                self.p[i] = self.p[last];
+                self.q[i] = self.q[last];
+                self.age[i] = self.age[last];
             }
         }
     }
     fn update(&mut self) -> bool {
-        match self.w.len() {
+        match self.len {
             1 => {
                 (self.p1, self.p2) = (self.p[0], self.q[0]);
                 self.v = self.p1 - self.p2;
@@ -251,10 +275,7 @@ pub fn closest(a: &Shape, ra: Mat3, pa: Vec3, b: &Shape, rb: Mat3, pb: Vec3, axi
             break;
         }
         s.last = Some(w);
-        s.w.push(w);
-        s.p.push(p);
-        s.q.push(q);
-        s.age.push(it as u32);
+        s.push(w, p, q, it as u32);
         if !s.update() {
             (check, degen) = (true, true);
             break;
@@ -266,7 +287,7 @@ pub fn closest(a: &Shape, ra: Mat3, pa: Vec3, b: &Shape, rb: Mat3, pb: Vec3, axi
             check = true;
             break;
         }
-        if it > 1000 || s.w.len() == 4 || d2 <= EPS * s.w.iter().map(|x| x.length_squared()).fold(0.0, f32::max) {
+        if it > 1000 || s.len == 4 || d2 <= EPS * s.w[..s.len].iter().map(|x| x.length_squared()).fold(0.0, f32::max) {
             break;
         }
     }
@@ -284,17 +305,25 @@ pub fn closest(a: &Shape, ra: Mat3, pa: Vec3, b: &Shape, rb: Mat3, pb: Vec3, axi
 }
 
 fn penetration(a: &Shape, ra: Mat3, pa: Vec3, b: &Shape, rb: Mat3, pb: Vec3, pen: Pen) -> Option<Closest> {
-    let dirs: Vec<Vec3> = match pen {
-        Pen::Tri([f, e0, e1, e2]) => [f, e0, e1, e2, (e1 + e0).normalize(), (e2 + e0).normalize(), (e2 + e1).normalize()].map(|d| rb * d).to_vec(),
-        Pen::Sphere => SPHERE.map(Vec3::from).to_vec(),
-    };
     let mut best = (f32::MAX, Vec3::ZERO);
-    for d in dirs {
+    let mut test = |d: Vec3| {
         let p = world(&ra, pa, a.support(local(&ra, -d)));
         let q = world(&rb, pb, b.support(local(&rb, d)));
         let delta = (q - p).dot(d);
         if !(delta >= best.0) {
             best = (delta, d);
+        }
+    };
+    match pen {
+        Pen::Tri([f, e0, e1, e2]) => {
+            for d in [f, e0, e1, e2, (e1 + e0).normalize(), (e2 + e0).normalize(), (e2 + e1).normalize()] {
+                test(rb * d);
+            }
+        }
+        Pen::Sphere => {
+            for &d in &SPHERE {
+                test(Vec3::from(d));
+            }
         }
     }
     let over = if best.0 >= 0.0 || matches!(pen, Pen::Tri(..)) { best.0 } else { 0.0 };

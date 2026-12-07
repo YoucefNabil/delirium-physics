@@ -233,8 +233,8 @@ impl BodyBalance {
         let pitch = sin(sdot(side, m.a, b"yzx")) * -2.0;
         let roll = sin(sdot(side, m.c, b"yzx")) * 2.0;
         for (i, l1) in SPINE.into_iter().zip([-0.07, 0.25, -0.07, 0.07]) {
-            ch.eff[i].desired[0] = l1;
-            ch.eff[i].desired[1] = 0.0;
+            ch.eff[i].desired[0] = l1 + ch.eff[i].zero[0];
+            ch.eff[i].desired[1] = ch.eff[i].zero[1];
         }
         let hip = |side: usize, des: bool| if des { ch.eff[HIP[side]].desired[0] } else { b.ch.actual(HIP[side], b.frames)[0] };
         let tw = (hip(0, true) - hip(1, true)).fma(0.15, hip(0, false) - hip(1, false));

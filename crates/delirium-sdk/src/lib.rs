@@ -150,11 +150,15 @@ pub unsafe extern "C" fn nm_part_name(i: i32, buf: *mut c_char, len: i32) -> i32
     }
 }
 
-pub struct NmWorld(Collision, Vec<Obstacle>);
+pub struct NmWorld {
+    col: Collision,
+    obs: Vec<Obstacle>,
+    box_count: usize,
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_world_create() -> *mut NmWorld {
-    Box::into_raw(Box::new(NmWorld(Collision::default(), vec![])))
+    Box::into_raw(Box::new(NmWorld { col: Collision::default(), obs: vec![], box_count: 0 }))
 }
 
 #[unsafe(no_mangle)]
@@ -177,14 +181,44 @@ pub unsafe extern "C" fn nm_world_add_mesh(w: *mut NmWorld, positions: *const f3
         return fail(NM_E_ARG, "nm_world_add_mesh: index past the vertices");
     }
     let m = if materials.is_null() { vec![0; t.len()] } else { unsafe { std::slice::from_raw_parts(materials, t.len()) }.to_vec() };
-    w.0.add(p, t, &m);
+    w.col.add(p, t, &m);
+    0
+}
+
+/// Adds or replaces a keyed mesh chunk in world `w` (for streaming cells / dynamic world patches without rebuilding the whole world).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_world_set_mesh(w: *mut NmWorld, id: u64, positions: *const f32, vertices: i32, triangles: *const u32, count: i32,
+                                           materials: *const u8) -> i32 {
+    let Some(w) = (unsafe { w.as_mut() }) else { return fail(NM_E_ARG, "null world") };
+    if vertices < 0 || count < 0 || (count > 0 && (positions.is_null() || triangles.is_null())) {
+        return fail(NM_E_ARG, "nm_world_set_mesh: bad arrays");
+    }
+    w.col.remove_chunk(id);
+    if count == 0 {
+        return 0;
+    }
+    let p = unsafe { std::slice::from_raw_parts(positions as *const [f32; 3], vertices as usize) };
+    let t = unsafe { std::slice::from_raw_parts(triangles as *const [u32; 3], count as usize) };
+    if t.iter().flatten().any(|&i| i as usize >= p.len()) {
+        return fail(NM_E_ARG, "nm_world_set_mesh: index past the vertices");
+    }
+    let m = if materials.is_null() { vec![0; t.len()] } else { unsafe { std::slice::from_raw_parts(materials, t.len()) }.to_vec() };
+    w.col.add_chunk(id, p, t, &m);
+    0
+}
+
+/// Removes a keyed mesh chunk added with `nm_world_set_mesh`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_world_remove_mesh(w: *mut NmWorld, id: u64) -> i32 {
+    let Some(w) = (unsafe { w.as_mut() }) else { return fail(NM_E_ARG, "null world") };
+    w.col.remove_chunk(id);
     0
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_world_add_floor(w: *mut NmWorld, x: f32, y: f32, z: f32, half: f32) -> i32 {
     let Some(w) = (unsafe { w.as_mut() }) else { return fail(NM_E_ARG, "null world") };
-    w.0.add_floor(x, y, z, half, 0);
+    w.col.add_floor(x, y, z, half, 0);
     0
 }
 
@@ -194,12 +228,50 @@ pub unsafe extern "C" fn nm_world_set_boxes(w: *mut NmWorld, boxes: *const f32, 
     if count < 0 || (count > 0 && boxes.is_null()) {
         return fail(NM_E_ARG, "nm_world_set_boxes: bad array");
     }
+    let walls: Vec<Obstacle> = w.obs.drain(w.box_count..).collect();
     let f = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(boxes, count as usize * 13) } };
-    w.1 = f.chunks(13).enumerate().map(|(k, b)| {
+    w.obs.clear();
+    w.obs.extend(f.chunks(13).enumerate().map(|(k, b)| {
         let c = Vec3::new(b[0], b[1], b[2]);
         let (rot, half, vel) = (Quat::from_xyzw(b[3], b[4], b[5], b[6]).normalize(), Vec3::new(b[7], b[8], b[9]), Vec3::new(b[10], b[11], b[12]));
         Obstacle { id: k as i32, at: c, rot, centre: c, half, vel, spin: Vec3::ZERO, com: c, parts: &[], last: None }
-    }).collect();
+    }));
+    w.box_count = w.obs.len();
+    w.obs.extend(walls);
+    0
+}
+
+/// Sets per-box angular velocities (rad/s, `count` x 3 floats) for dynamic boxes previously set via `nm_world_set_boxes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_world_set_box_spins(w: *mut NmWorld, spins: *const f32, count: i32) -> i32 {
+    let Some(w) = (unsafe { w.as_mut() }) else { return fail(NM_E_ARG, "null world") };
+    if count < 0 || (count > 0 && spins.is_null()) {
+        return fail(NM_E_ARG, "nm_world_set_box_spins: bad array");
+    }
+    let n = (count as usize).min(w.box_count);
+    let f = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(spins, n * 3) } };
+    for (ob, s) in w.obs[..n].iter_mut().zip(f.chunks_exact(3)) {
+        ob.spin = Vec3::new(s[0], s[1], s[2]);
+    }
+    0
+}
+
+/// Sets solid static box walls (`count` x 10 floats: centre xyz, quat xyzw, half-extents xyz).
+/// Blocks fast bodies from either side without counting as moving obstacles or car hits. `count` 0 clears.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_world_set_walls(w: *mut NmWorld, walls: *const f32, count: i32) -> i32 {
+    let Some(w) = (unsafe { w.as_mut() }) else { return fail(NM_E_ARG, "null world") };
+    if count < 0 || (count > 0 && walls.is_null()) {
+        return fail(NM_E_ARG, "nm_world_set_walls: bad array");
+    }
+    w.obs.truncate(w.box_count);
+    let f = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(walls, count as usize * 10) } };
+    w.obs.extend(f.chunks_exact(10).map(|b| {
+        let c = Vec3::new(b[0], b[1], b[2]);
+        let rot = Quat::from_xyzw(b[3], b[4], b[5], b[6]).normalize();
+        let half = Vec3::new(b[7], b[8], b[9]);
+        Obstacle { id: delirium::ragdoll::WALL_ID, at: c, rot, centre: c, half, vel: Vec3::ZERO, spin: Vec3::ZERO, com: c, parts: &[], last: None }
+    }));
     0
 }
 
@@ -218,7 +290,7 @@ pub extern "C" fn nm_set_surface(material: i32, friction: f32, elasticity: f32) 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_world_triangle_count(w: *const NmWorld) -> i32 {
-    unsafe { w.as_ref() }.map_or_else(|| fail(NM_E_ARG, "null world"), |w| w.0.len() as i32)
+    unsafe { w.as_ref() }.map_or_else(|| fail(NM_E_ARG, "null world"), |w| w.col.len() as i32)
 }
 
 #[unsafe(no_mangle)]
@@ -227,7 +299,7 @@ pub unsafe extern "C" fn nm_world_raycast(w: *const NmWorld, from: *const f32, d
     if from.is_null() || dir.is_null() {
         return fail(NM_E_ARG, "null vector");
     }
-    match w.0.cast(unsafe { v3(from) }, unsafe { v3(dir) }.normalize_or_zero(), len) {
+    match w.col.cast(unsafe { v3(from) }, unsafe { v3(dir) }.normalize_or_zero(), len) {
         Some((t, n)) => {
             if !dist.is_null() {
                 unsafe { *dist = t };
@@ -541,17 +613,17 @@ pub unsafe extern "C" fn nm_agent_step(a: *mut NmAgent, w: *const NmWorld, dt: f
     if a.mode == NM_MODE_BODY {
         // a new agent's ragdoll starts "fresh" (no ground contacts) until its agent steps it once; nothing else clears it here
         a.agent.doll.fresh = false;
-        a.agent.doll.step(&a.build, &w.0, dt, Default::default(), &w.1, &a.others);
+        a.agent.doll.step(&a.build, &w.col, dt, Default::default(), &w.obs, &a.others);
     } else if a.mode == NM_MODE_FOLLOW {
         if let Some((net, st)) = a.helper.as_mut() {
-            helper::tick(net, &net.w, &mut a.agent, &w.0, st, dt);
+            helper::tick(net, &net.w, &mut a.agent, &w.col, st, dt);
         }
-        a.agent.step_follow(&a.build, &w.0, dt, &w.1, &a.others);
+        a.agent.step_follow(&a.build, &w.col, dt, &w.obs, &a.others);
     } else {
         if let Some((net, st)) = a.helper.as_mut() {
-            helper::tick(net, &net.w, &mut a.agent, &w.0, st, dt);
+            helper::tick(net, &net.w, &mut a.agent, &w.col, st, dt);
         }
-        a.agent.step(&a.build, &w.0, dt, &w.1, &a.others);
+        a.agent.step(&a.build, &w.col, dt, &w.obs, &a.others);
     }
     a.set.fill(false);
     0
@@ -634,12 +706,12 @@ pub unsafe extern "C" fn nm_group_step(g: *mut NmGroup, w: *const NmWorld, agent
     }
     for a in all.iter_mut() {
         if let Some((net, st)) = a.helper.as_mut() {
-            helper::tick(net, &net.w, &mut a.agent, &w.0, st, dt);
+            helper::tick(net, &net.w, &mut a.agent, &w.col, st, dt);
         }
     }
     let mut members: Vec<(&mut Agent, usize, &Build, &[Obstacle], &[delirium::ragdoll::Capsule])> =
-        all.iter_mut().map(|a| { let a = &mut **a; (&mut a.agent, a.id, &a.build, &w.1[..], &a.others[..]) }).collect();
-    Agent::step_group(&mut members, &w.0, dt, &mut g.0);
+        all.iter_mut().map(|a| { let a = &mut **a; (&mut a.agent, a.id, &a.build, &w.obs[..], &a.others[..]) }).collect();
+    Agent::step_group(&mut members, &w.col, dt, &mut g.0);
     drop(members);
     all.iter_mut().for_each(|a| a.set.fill(false));
     0
@@ -768,11 +840,41 @@ pub unsafe extern "C" fn nm_agent_set_incoming_transforms(a: *mut NmAgent, trans
     if n > 0 && (transforms.is_null() || n != a.agent.doll.frames().count()) {
         return fail(NM_E_ARG, "need every part's transform");
     }
-    a.agent.incoming = (0..n).map(|k| unsafe {
-        let s = transforms.add(k * 7);
-        Transform { translation: v3(s), rotation: Quat::from_xyzw(*s.add(3), *s.add(4), *s.add(5), *s.add(6)), ..Default::default() }
-    }).collect();
+    a.agent.incoming.clear();
+    a.agent.incoming.reserve(n);
+    for k in 0..n {
+        let s = unsafe { transforms.add(k * 7) };
+        let q = unsafe { Quat::from_xyzw(*s.add(3), *s.add(4), *s.add(5), *s.add(6)) };
+        a.agent.incoming.push(Transform {
+            translation: unsafe { v3(s) },
+            rotation: if q.length_squared() > 1e-8 { q.normalize() } else { Quat::IDENTITY },
+            ..Default::default()
+        });
+    }
     0
+}
+
+/// Continuously blends masked joints toward the last `nm_agent_set_incoming_transforms` pose after behaviours on every
+/// substep (e.g. mask `"ub"` to muscle upper body back into animation stance while `bodyBalance` keeps balancing legs).
+/// `weight <= 0` turns it off; `stiffness > 0` blends joint stiffness toward that target (`0` keeps behaviour stiffness).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_agent_set_active_pose(a: *mut NmAgent, mask: *const c_char, weight: f32, stiffness: f32) -> i32 {
+    let a = agent!(a);
+    let m = if mask.is_null() { None } else { unsafe { text(mask) } };
+    a.agent.set_active_pose(m, weight, stiffness);
+    0
+}
+
+/// RMS joint-angle error (radians) between the agent's current pose and `incoming` on `mask` (null: full body).
+/// Returns `< 0` on invalid agent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_agent_pose_error(a: *const NmAgent, mask: *const c_char) -> f32 {
+    if a.is_null() {
+        return -1.0;
+    }
+    let a = unsafe { &*a };
+    let m = if mask.is_null() { None } else { unsafe { text(mask) } };
+    a.agent.pose_error(m)
 }
 
 /// The pose the agent's muscles and balance hold (its "zero pose"), from every part's world transform (7 floats each:
@@ -857,6 +959,19 @@ pub unsafe extern "C" fn nm_agent_get_part_contact(a: *const NmAgent, i: i32) ->
     let a = agent_ref!(a);
     let Some(k) = part(a, i) else { return fail(NM_E_ARG, "no such part") };
     a.agent.doll.touch[k] as i32
+}
+
+/// Supplies actual host physics surface contact flags for FOLLOW mode (1 byte per part: non-zero = touching ground/wall).
+/// When called before `nm_agent_step`, FOLLOW mode uses these directly instead of probing Delirium's triangle mesh.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_agent_set_part_contacts(a: *mut NmAgent, flags: *const u8, parts: i32) -> i32 {
+    let a = agent!(a);
+    if parts < 0 || (parts > 0 && flags.is_null()) {
+        return fail(NM_E_ARG, "nm_agent_set_part_contacts: bad array");
+    }
+    let slice = if parts == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(flags, parts as usize) } };
+    a.agent.doll.set_host_contacts(slice);
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -960,7 +1075,7 @@ pub unsafe extern "C" fn nm_agent_get_joint(a: *const NmAgent, i: i32, parent: *
 }
 
 fn message(m: i32) -> Option<&'static msg::Message> {
-    msg::MESSAGES.get(m as usize).filter(|_| m >= 0)
+    (m >= 0).then(|| msg::message_at(m as usize)).flatten()
 }
 
 fn param(m: i32, p: i32) -> Option<&'static msg::Param> {
@@ -969,7 +1084,7 @@ fn param(m: i32, p: i32) -> Option<&'static msg::Param> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_message_count() -> i32 {
-    msg::MESSAGES.len() as i32
+    msg::message_count() as i32
 }
 
 #[unsafe(no_mangle)]
@@ -983,7 +1098,7 @@ pub unsafe extern "C" fn nm_message_name(m: i32, buf: *mut c_char, len: i32) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_message_find(name: *const c_char) -> i32 {
     let n = unsafe { text(name) }.unwrap_or("");
-    msg::MESSAGES.iter().position(|m| m.name == n).map_or_else(|| fail(NM_E_MESSAGE, format!("no message {n}")), |i| i as i32)
+    msg::message_index(n).map_or_else(|| fail(NM_E_MESSAGE, format!("no message {n}")), |i| i as i32)
 }
 
 #[unsafe(no_mangle)]
@@ -1114,7 +1229,7 @@ pub unsafe extern "C" fn nm_msg_send(a: *mut NmAgent, w: *const NmWorld) -> i32 
     let Some((m, ps)) = a.pending.take() else { return fail(NM_E_STATE, "nm_msg_begin first") };
     let ps: Vec<(&str, Value)> = ps.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
     let mut st = std::mem::take(&mut a.agent.msgs);
-    let r = msg::send(&mut a.agent, &a.build, &w.0, &mut st, &m, &ps);
+    let r = msg::send(&mut a.agent, &a.build, &w.col, &mut st, &m, &ps);
     a.agent.msgs = st;
     match r {
         Ok(n) => n as i32,
@@ -1146,6 +1261,48 @@ pub unsafe extern "C" fn nm_agent_get_param_string(a: *const NmAgent, message: *
         Some(_) => fail(NM_E_TYPE, "not a string param"),
         None => fail(NM_E_STATE, "the port doesn't keep this param"),
     }
+}
+
+/// Sends a message formatted as text (`"highFall start=true bodyStiffness=12"`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_msg_send_text(a: *mut NmAgent, w: *const NmWorld, line: *const c_char) -> i32 {
+    let a = agent!(a);
+    let Some(w) = (unsafe { w.as_ref() }) else { return fail(NM_E_ARG, "null world") };
+    let Some(line) = (unsafe { text(line) }) else { return fail(NM_E_ARG, "null line") };
+    match msg::send_line(&mut a.agent, &a.build, &w.col, line) {
+        Ok(unused) => unused as i32,
+        Err(msg::Error::Message) => fail(NM_E_MESSAGE, format!("no message in {line}")),
+        Err(msg::Error::Param) => fail(NM_E_PARAM, format!("{line}: a param it doesn't take")),
+        Err(msg::Error::Type) => fail(NM_E_TYPE, format!("{line}: a param of the wrong type")),
+    }
+}
+
+/// Scales every muscle's strength on this agent (1 = default; >1 for heavy/armored/boss NPCs, <1 for weak ones).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_agent_set_strength(a: *mut NmAgent, strength: f32) -> i32 {
+    let a = agent!(a);
+    if !(strength.is_finite() && strength > 0.0) {
+        return fail(NM_E_ARG, "strength must be finite and > 0");
+    }
+    a.agent.strength = strength;
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_agent_get_strength(a: *const NmAgent) -> f32 {
+    unsafe { a.as_ref() }.map_or(0.0, |a| a.agent.strength)
+}
+
+/// When on (1), queued impulses follow a part moved by `nm_agent_set_part_state[s]` instead of levering around its old position.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_set_carry_pushes(on: i32) -> i32 {
+    delirium::ragdoll::set_carry_pushes(on != 0);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_agent_is_high_falling(a: *const NmAgent) -> i32 {
+    agent_ref!(a).agent.high_falling() as i32
 }
 
 #[unsafe(no_mangle)]
@@ -1231,7 +1388,7 @@ pub unsafe extern "C" fn nm_agent_task_shot(a: *mut NmAgent, w: *const NmWorld, 
     let hit = nm::Hit { health, ..nm::Hit::ragdoll(&a.agent) };
     let dir = unsafe { v3(dir) }.normalize_or_zero();
     let at = unsafe { v3(at) };
-    with_rand(&mut a.rand, |r| with_tp(|tp| nm::task_shot(&mut a.agent, &a.build, &w.0, tp, r, set, hit, part as usize, at, dir * SHOT_FORCE, -dir, false)));
+    with_rand(&mut a.rand, |r| with_tp(|tp| nm::task_shot(&mut a.agent, &a.build, &w.col, tp, r, set, hit, part as usize, at, dir * SHOT_FORCE, -dir, false)));
     0
 }
 
@@ -1241,7 +1398,7 @@ pub unsafe extern "C" fn nm_agent_task_balance(a: *mut NmAgent, w: *const NmWorl
     let Some(w) = (unsafe { w.as_ref() }) else { return fail(NM_E_ARG, "null world") };
     let set = unsafe { text(set) }.unwrap_or("*");
     let look = (!look.is_null()).then(|| unsafe { v3(look) });
-    with_tp(|tp| nm::task_balance(&mut a.agent, &a.build, &w.0, tp, set, look, false));
+    with_tp(|tp| nm::task_balance(&mut a.agent, &a.build, &w.col, tp, set, look, false));
     0
 }
 
@@ -1262,7 +1419,7 @@ pub unsafe extern "C" fn nm_agent_task_flinch(a: *mut NmAgent, w: *const NmWorld
     }
     let set = unsafe { text(set) }.unwrap_or("*");
     let from = unsafe { v3(from) };
-    with_rand(&mut a.rand, |r| with_tp(|tp| nm::task_flinch(&mut a.agent, &a.build, &w.0, tp, r, set, from)));
+    with_rand(&mut a.rand, |r| with_tp(|tp| nm::task_flinch(&mut a.agent, &a.build, &w.col, tp, r, set, from)));
     0
 }
 
@@ -1330,5 +1487,5 @@ pub fn agent_core(a: &NmAgent) -> &Agent {
 /// Rust hosts: what the helper would see now (its own state if attached, else a fresh one).
 pub fn helper_observe(a: &NmAgent, w: &NmWorld) -> [f32; helper::OBS] {
     let st = a.helper.as_ref().map_or_else(helper::State::default, |h| h.1);
-    helper::observe(&a.agent, &w.0, &st)
+    helper::observe(&a.agent, &w.col, &st)
 }

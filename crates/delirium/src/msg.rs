@@ -590,8 +590,64 @@ fn intern(s: &str) -> &'static str {
     k
 }
 
+pub fn all_messages() -> impl Iterator<Item = &'static Message> {
+    MESSAGES.iter().chain(crate::extras::messages())
+}
+
+pub fn message_count() -> usize {
+    all_messages().count()
+}
+
+pub fn message_at(i: usize) -> Option<&'static Message> {
+    all_messages().nth(i)
+}
+
+pub fn message_index(name: &str) -> Option<usize> {
+    all_messages().position(|m| m.name == name)
+}
+
 pub fn find(name: &str) -> Option<&'static Message> {
-    MESSAGES.iter().chain(crate::extras::messages()).find(|m| m.name == name)
+    all_messages().find(|m| m.name == name)
+}
+
+pub fn parse_value(kind: Kind, s: &str) -> Option<Value> {
+    match kind {
+        Kind::Float => s.parse().ok().map(Value::Float),
+        Kind::Int => s.parse().ok().map(Value::Int),
+        Kind::Bool => match s {
+            "true" | "1" => Some(Value::Bool(true)),
+            "false" | "0" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        Kind::Vec3 => {
+            let mut it = s.split(',').map(|x| x.parse::<f32>().ok());
+            Some(Value::Vec3(Vec3::new(it.next()??, it.next()??, it.next()??)))
+        }
+        Kind::Str => Some(Value::Str(s.to_string())),
+    }
+}
+
+pub fn send_line(a: &mut Agent, build: &Build, world: &Collision, line: &str) -> Result<usize, Error> {
+    let mut w = line.split_whitespace();
+    let Some(name) = w.next() else { return Err(Error::Message) };
+    let m = find(name).ok_or(Error::Message)?;
+    let mut ps: Vec<(&str, Value)> = Vec::new();
+    for kv in w {
+        let Some((k, v)) = kv.split_once('=') else { continue };
+        let kind = if k == "start" {
+            Kind::Bool
+        } else {
+            let Some(p) = m.params.iter().find(|p| p.name == k) else { continue };
+            p.kind
+        };
+        if let Some(val) = parse_value(kind, v) {
+            ps.push((k, val));
+        }
+    }
+    let mut st = std::mem::take(&mut a.msgs);
+    let r = send(a, build, world, &mut st, m.name, &ps);
+    a.msgs = st;
+    r
 }
 
 pub fn send(a: &mut Agent, build: &Build, world: &Collision, st: &mut State, msg: &str, params: &[(&str, Value)]) -> Result<usize, Error> {

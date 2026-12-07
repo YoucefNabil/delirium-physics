@@ -4,7 +4,8 @@ use std::sync::Arc;
 use crate::prelude::*;
 use crate::Fma;
 
-const CELL: f32 = 8.0;
+const CELL: f32 = 2.0;
+const MAX_TRI_CELLS: usize = 64;
 const NEAR_SLACK: f32 = 2.0;
 pub const EYE: f32 = 1.7;
 const RADIUS: f32 = 0.35;
@@ -17,9 +18,9 @@ pub struct Collision {
     chunks: Vec<Option<Chunk>>,
     keys: HashMap<u64, u32>,
     free: Vec<u32>,
-    cells: HashMap<(i32, i32), Vec<(u32, u32)>>,
+    cells: HashMap<(i32, i32, i32), Vec<(u32, u32)>>,
+    large: Vec<(u32, u32)>,
     count: usize,
-    neighbours: std::sync::RwLock<HashMap<(u32, u32), [Option<(u32, u32)>; 3]>>,
     #[cfg(feature = "portal")]
     pub holes: Vec<Hole>,
 }
@@ -147,14 +148,64 @@ fn clamp_to_cone(n: Vec3, axis: Vec3, cos: f32) -> Vec3 {
 
 struct Chunk {
     triangles: Vec<[Vec3; 3]>,
+    tri_lo: Vec<Vec3>,
+    tri_hi: Vec<Vec3>,
+    tri_n: Vec<Vec3>,
+    adj: Vec<[Option<Vec3>; 3]>,
     faces: Vec<Option<Face>>,
     materials: Vec<u8>,
     flags: Vec<u8>,
-    cells: Vec<(i32, i32)>,
+    cells: Vec<(i32, i32, i32)>,
+    has_large: bool,
     order: Vec<u32>,
     listed: Vec<bool>,
     meshes: Vec<ChunkMesh>,
     bounds: (Vec3, Vec3),
+}
+
+fn quant_v(v: Vec3) -> [i32; 3] {
+    [(v.x * 1000.0).round() as i32, (v.y * 1000.0).round() as i32, (v.z * 1000.0).round() as i32]
+}
+
+fn edge_key(a: Vec3, b: Vec3) -> ([i32; 3], [i32; 3]) {
+    let (qa, qb) = (quant_v(a), quant_v(b));
+    if qa <= qb { (qa, qb) } else { (qb, qa) }
+}
+
+fn recompute_adj(chunk: &mut Chunk) {
+    let n = chunk.triangles.len();
+    chunk.adj.resize(n, [None; 3]);
+    let mut edges: HashMap<([i32; 3], [i32; 3]), (u32, Option<u32>)> = HashMap::with_capacity(n * 2);
+    for (id, t) in chunk.triangles.iter().enumerate() {
+        for k in 0..3 {
+            let key = edge_key(t[k], t[(k + 1) % 3]);
+            edges.entry(key)
+                .and_modify(|e| {
+                    if e.1.is_none() {
+                        e.1 = Some(id as u32);
+                    }
+                })
+                .or_insert((id as u32, None));
+        }
+    }
+    for (id, t) in chunk.triangles.iter().enumerate() {
+        if chunk.faces[id].is_some() {
+            continue;
+        }
+        let mut a = [None; 3];
+        for k in 0..3 {
+            let key = edge_key(t[k], t[(k + 1) % 3]);
+            if let Some(&(first, second)) = edges.get(&key) {
+                let other = if first as usize != id { Some(first) } else { second };
+                if let Some(o) = other {
+                    if chunk.triangles[o as usize] != *t {
+                        a[k] = Some(chunk.tri_n[o as usize]);
+                    }
+                }
+            }
+        }
+        chunk.adj[id] = a;
+    }
 }
 
 struct ChunkMesh {
@@ -206,7 +257,7 @@ impl Collision {
         let slot = match self.keys.get(&key) {
             Some(&s) => s,
             None => {
-                let chunk = Chunk { triangles: vec![], faces: vec![], materials: vec![], flags: vec![], cells: vec![], order: vec![], listed: vec![], meshes: vec![], bounds: (Vec3::INFINITY, Vec3::NEG_INFINITY) };
+                let chunk = Chunk { triangles: vec![], tri_lo: vec![], tri_hi: vec![], tri_n: vec![], adj: vec![], faces: vec![], materials: vec![], flags: vec![], cells: vec![], has_large: false, order: vec![], listed: vec![], meshes: vec![], bounds: (Vec3::INFINITY, Vec3::NEG_INFINITY) };
                 let s = match self.free.pop() {
                     Some(s) => { self.chunks[s as usize] = Some(chunk); s }
                     None => { self.chunks.push(Some(chunk)); self.chunks.len() as u32 - 1 }
@@ -215,10 +266,10 @@ impl Collision {
                 s
             }
         };
-        self.neighbours.get_mut().unwrap().clear();
         let chunk = self.chunks[slot as usize].as_mut().unwrap();
         let before = chunk.triangles.len();
-        let mut touched = std::collections::HashSet::<(i32, i32)>::from_iter(chunk.cells.iter().copied());
+        let mut touched = std::collections::HashSet::<(i32, i32, i32)>::from_iter(chunk.cells.iter().copied());
+        let mut need_adj = false;
         for (k, t) in triangles.iter().enumerate() {
             let Some(tri) = t.iter().map(|&i| positions.get(i as usize).map(|p| Vec3::from(*p))).collect::<Option<Vec<_>>>() else { continue };
             let tri = [tri[0], tri[1], tri[2]];
@@ -227,13 +278,20 @@ impl Collision {
                 continue;
             }
             let id = chunk.triangles.len() as u32;
+            let face_opt = faces.get(k).cloned().flatten();
+            let n = face_opt.as_ref().map_or_else(|| (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero(), |f| f.n);
+            if face_opt.is_none() {
+                need_adj = true;
+            }
             chunk.triangles.push(tri);
-            chunk.faces.push(faces.get(k).cloned().flatten());
-            chunk.order.push(faces.get(k).and_then(|f| f.as_ref()).map_or(id, |f| before as u32 + f.rank));
-            let face = faces.get(k).and_then(|f| f.as_ref());
-            chunk.listed.push(face.is_some_and(|f| f.mesh.is_some()));
+            chunk.tri_lo.push(lo);
+            chunk.tri_hi.push(hi);
+            chunk.tri_n.push(n);
+            chunk.adj.push([None; 3]);
+            chunk.order.push(face_opt.as_ref().map_or(id, |f| before as u32 + f.rank));
+            chunk.listed.push(face_opt.as_ref().is_some_and(|f| f.mesh.is_some()));
             chunk.bounds = (chunk.bounds.0.min(lo), chunk.bounds.1.max(hi));
-            if let Some(((tree, tri), place)) = face.and_then(|f| f.mesh.clone().map(|m| (m, f.place))) {
+            if let Some(((tree, tri_idx), place)) = face_opt.as_ref().and_then(|f| f.mesh.clone().map(|m| (m, f.place))) {
                 let (rot, pos) = place.unwrap_or((Quat::IDENTITY, Vec3::ZERO));
                 let m = match chunk.meshes.iter().position(|m| Arc::ptr_eq(&m.tree, &tree) && m.rot == rot && m.pos == pos) {
                     Some(m) => m,
@@ -242,18 +300,33 @@ impl Collision {
                         chunk.meshes.len() - 1
                     }
                 };
-                if let Some(slot) = chunk.meshes[m].ids.get_mut(tri as usize) {
-                    *slot = id;
+                if let Some(slot_id) = chunk.meshes[m].ids.get_mut(tri_idx as usize) {
+                    *slot_id = id;
                 }
             }
+            chunk.faces.push(face_opt);
             chunk.materials.push(materials.get(k).copied().unwrap_or(0));
             chunk.flags.push(flags.get(k).copied().unwrap_or(0));
-            for x in cell(lo.x)..=cell(hi.x) {
-                for y in cell(lo.y)..=cell(hi.y) {
-                    self.cells.entry((x, y)).or_default().push((slot, id));
-                    touched.insert((x, y));
+            let (x0, x1) = (cell(lo.x), cell(hi.x));
+            let (y0, y1) = (cell(lo.y), cell(hi.y));
+            let (z0, z1) = (cell(lo.z), cell(hi.z));
+            let span = (x1 - x0 + 1) as usize * (y1 - y0 + 1) as usize * (z1 - z0 + 1) as usize;
+            if span > MAX_TRI_CELLS {
+                self.large.push((slot, id));
+                chunk.has_large = true;
+            } else {
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            self.cells.entry((x, y, z)).or_default().push((slot, id));
+                            touched.insert((x, y, z));
+                        }
+                    }
                 }
             }
+        }
+        if need_adj && chunk.triangles.len() > before {
+            recompute_adj(chunk);
         }
         chunk.cells = touched.into_iter().collect();
         self.count += chunk.triangles.len() - before;
@@ -266,7 +339,6 @@ impl Collision {
     pub fn remove_chunk(&mut self, key: u64) {
         let Some(slot) = self.keys.remove(&key) else { return };
         let Some(chunk) = self.chunks[slot as usize].take() else { return };
-        self.neighbours.get_mut().unwrap().clear();
         for c in &chunk.cells {
             if let Some(list) = self.cells.get_mut(c) {
                 list.retain(|e| e.0 != slot);
@@ -274,6 +346,9 @@ impl Collision {
                     self.cells.remove(c);
                 }
             }
+        }
+        if chunk.has_large {
+            self.large.retain(|e| e.0 != slot);
         }
         self.count -= chunk.triangles.len();
         self.free.push(slot);
@@ -297,13 +372,30 @@ impl Collision {
 
     fn grid_near(&self, lo: Vec3, hi: Vec3, slack: f32, keep: impl Fn(&Chunk, u32) -> bool) -> Vec<(u32, u32)> {
         let chunk = |(s, _): (u32, u32)| self.chunks[s as usize].as_ref().unwrap();
-        let mut ids: Vec<(u32, u32)> = (cell(lo.x)..=cell(hi.x)).flat_map(|x| (cell(lo.y)..=cell(hi.y)).map(move |y| (x, y)))
-            .flat_map(|c| self.cells.get(&c).into_iter().flatten().copied()).filter(|&e| keep(chunk(e), e.1)).collect();
         let (blo, bhi) = (lo - Vec3::splat(slack), hi + Vec3::splat(slack));
-        ids.retain(|&e| {
-            let t = chunk(e).triangles[e.1 as usize];
-            t[0].min(t[1]).min(t[2]).cmple(bhi).all() && t[0].max(t[1]).max(t[2]).cmpge(blo).all()
-        });
+        let mut ids: Vec<(u32, u32)> = Vec::new();
+        for x in cell(blo.x)..=cell(bhi.x) {
+            for y in cell(blo.y)..=cell(bhi.y) {
+                for z in cell(blo.z)..=cell(bhi.z) {
+                    if let Some(list) = self.cells.get(&(x, y, z)) {
+                        for &e in list {
+                            let c = chunk(e);
+                            let idx = e.1 as usize;
+                            if keep(c, e.1) && c.tri_lo[idx].cmple(bhi).all() && c.tri_hi[idx].cmpge(blo).all() {
+                                ids.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &e in &self.large {
+            let c = chunk(e);
+            let idx = e.1 as usize;
+            if keep(c, e.1) && c.tri_lo[idx].cmple(bhi).all() && c.tri_hi[idx].cmpge(blo).all() {
+                ids.push(e);
+            }
+        }
         ids.sort_unstable();
         ids.dedup();
         ids.sort_by_key(|&(s, i)| (s, chunk((s, i)).order[i as usize]));
@@ -338,26 +430,15 @@ impl Collision {
     fn tuples(&self, ids: Vec<(u32, u32)>) -> Vec<([Vec3; 3], u8, [Vec3; 4], u8, u32, Poly)> {
         let chunk = |(s, _): (u32, u32)| self.chunks[s as usize].as_ref().unwrap();
         let tri = |e: (u32, u32)| chunk(e).triangles[e.1 as usize];
-        let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).normalize_or_zero();
-        let near: Vec<((u32, u32), [Vec3; 3])> = ids.into_iter().map(|e| (e, tri(e))).collect();
         let face = |e: (u32, u32)| chunk(e).faces.get(e.1 as usize).and_then(|f| f.as_ref());
         let quad = |a: (u32, u32)| face(a).is_some_and(|f| f.half == 1) && face((a.0, a.1 + 1)).is_some_and(|f| f.half == 2);
-        near.into_iter().map(|(e, t)| {
-            let (n, across) = match &chunk(e).faces[e.1 as usize] {
+        ids.into_iter().map(|e| {
+            let c = chunk(e);
+            let idx = e.1 as usize;
+            let t = c.triangles[idx];
+            let (n, across) = match &c.faces[idx] {
                 Some(f) => (f.n, f.across),
-                None => {
-                    let cached = self.neighbours.read().unwrap().get(&e).copied();
-                    let found = cached.unwrap_or_else(|| {
-                        let f = std::array::from_fn(|k| {
-                            let (p, q) = (t[k], t[(k + 1) % 3]);
-                            self.cells.get(&(cell(p.x), cell(p.y))).into_iter().flatten().copied()
-                                .filter(|&o| o.0 == e.0).filter(|&e| { let o = tri(e); o != t && o.contains(&p) && o.contains(&q) }).min()
-                        });
-                        self.neighbours.write().unwrap().insert(e, f);
-                        f
-                    });
-                    (normal(t), found.map(|o| o.map(|o| normal(tri(o)))))
-                }
+                None => (c.tri_n[idx], c.adj[idx]),
             };
             let edge = |k: usize| across[k].map(|m| if n.dot(m.cross(t[(k + 1) % 3] - t[k])) > 0.0 {
                 let h = n + m;
@@ -376,33 +457,48 @@ impl Collision {
             } else {
                 [sides(t, across, 0), sides(t, across, 1), sides(t, across, 2), None]
             } };
-            (t, chunk(e).materials[e.1 as usize], [n, edges[0].unwrap_or(n), edges[1].unwrap_or(n), edges[2].unwrap_or(n)], mask, e.0, poly)
+            (t, c.materials[idx], [n, edges[0].unwrap_or(n), edges[1].unwrap_or(n), edges[2].unwrap_or(n)], mask, e.0, poly)
         }).collect()
     }
 
     pub fn segment(&self, from: Vec3, to: Vec3) -> Option<(Vec3, Vec3)> {
         let (lo, hi) = (from.min(to), from.max(to));
         let mut best: Option<(f32, Vec3)> = None;
+        let mut check_entry = |slot: u32, id: u32| {
+            let Some(chunk) = self.chunks[slot as usize].as_ref() else { return };
+            let idx = id as usize;
+            if !chunk.tri_lo[idx].cmple(hi).all() || !chunk.tri_hi[idx].cmpge(lo).all() {
+                return;
+            }
+            let test = |id: u32| {
+                let i = id as usize;
+                let face = chunk.faces[i].as_ref();
+                let t = face.and_then(|f| f.raw).unwrap_or(chunk.triangles[i]);
+                let n = chunk.tri_n[i];
+                (segment_triangle(t, n, from, to), n)
+            };
+            if chunk.faces[idx].as_ref().is_some_and(|f| f.half == 2) && test(id - 1).0.err().is_none_or(|c| c < 4) {
+                return;
+            }
+            if let (Ok(f), n) = test(id) {
+                if best.is_none_or(|b| f < b.0) {
+                    best = Some((f, n));
+                }
+            }
+        };
         for x in cell(lo.x)..=cell(hi.x) {
             for y in cell(lo.y)..=cell(hi.y) {
-                for &(slot, id) in self.cells.get(&(x, y)).into_iter().flatten() {
-                    let Some(chunk) = self.chunks[slot as usize].as_ref() else { continue };
-                    let test = |id: u32| {
-                        let face = chunk.faces[id as usize].as_ref();
-                        let t = face.and_then(|f| f.raw).unwrap_or(chunk.triangles[id as usize]);
-                        let n = face.map_or_else(|| (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero(), |f| f.n);
-                        (segment_triangle(t, n, from, to), n)
-                    };
-                    if chunk.faces[id as usize].as_ref().is_some_and(|f| f.half == 2) && test(id - 1).0.err().is_none_or(|c| c < 4) {
-                        continue;
-                    }
-                    if let (Ok(f), n) = test(id) {
-                        if best.is_none_or(|b| f < b.0) {
-                            best = Some((f, n));
+                for z in cell(lo.z)..=cell(hi.z) {
+                    if let Some(list) = self.cells.get(&(x, y, z)) {
+                        for &(slot, id) in list {
+                            check_entry(slot, id);
                         }
                     }
                 }
             }
+        }
+        for &(slot, id) in &self.large {
+            check_entry(slot, id);
         }
         best.map(|(f, n)| (from + (to - from) * f, n))
     }
@@ -419,22 +515,36 @@ impl Collision {
         let to = from + dir * len;
         let (lo, hi) = (from.min(to), from.max(to));
         let mut best: Option<(f32, Vec3, (u32, u32))> = None;
+        let mut check_entry = |slot: u32, id: u32| {
+            let Some(chunk) = self.chunks[slot as usize].as_ref() else { return };
+            let idx = id as usize;
+            if !chunk.tri_lo[idx].cmple(hi).all() || !chunk.tri_hi[idx].cmpge(lo).all() {
+                return;
+            }
+            if let Some((t, n)) = ray_triangle(chunk.triangles[idx], from, dir, len, best.map(|b| b.0)) {
+                if ground && n.z.abs() < 0.7 {
+                    return;
+                }
+                #[cfg(feature = "portal")]
+                if self.in_hole(from + dir * t) {
+                    return;
+                }
+                best = Some((t, n, (slot, id)));
+            }
+        };
         for x in cell(lo.x)..=cell(hi.x) {
             for y in cell(lo.y)..=cell(hi.y) {
-                for &(slot, id) in self.cells.get(&(x, y)).into_iter().flatten() {
-                    let Some(chunk) = self.chunks[slot as usize].as_ref() else { continue };
-                    if let Some((t, n)) = ray_triangle(chunk.triangles[id as usize], from, dir, len, best.map(|b| b.0)) {
-                        if ground && n.z.abs() < 0.7 {
-                            continue;
+                for z in cell(lo.z)..=cell(hi.z) {
+                    if let Some(list) = self.cells.get(&(x, y, z)) {
+                        for &(slot, id) in list {
+                            check_entry(slot, id);
                         }
-                        #[cfg(feature = "portal")]
-                        if self.in_hole(from + dir * t) {
-                            continue;
-                        }
-                        best = Some((t, n, (slot, id)));
                     }
                 }
             }
+        }
+        for &(slot, id) in &self.large {
+            check_entry(slot, id);
         }
         best
     }
@@ -442,17 +552,26 @@ impl Collision {
     pub fn near(&self, lo: Vec3, hi: Vec3) -> Near {
         let mut tris = vec![];
         let mut seen = std::collections::HashSet::new();
+        let mut check_entry = |slot: u32, id: u32| {
+            let Some(chunk) = self.chunks[slot as usize].as_ref() else { return };
+            let idx = id as usize;
+            if chunk.tri_lo[idx].cmple(hi).all() && chunk.tri_hi[idx].cmpge(lo).all() && seen.insert((slot, id)) {
+                tris.push(chunk.triangles[idx]);
+            }
+        };
         for x in cell(lo.x)..=cell(hi.x) {
             for y in cell(lo.y)..=cell(hi.y) {
-                for &(slot, id) in self.cells.get(&(x, y)).into_iter().flatten() {
-                    let Some(chunk) = self.chunks[slot as usize].as_ref() else { continue };
-                    let t = chunk.triangles[id as usize];
-                    let (tlo, thi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
-                    if tlo.cmple(hi).all() && thi.cmpge(lo).all() && seen.insert((slot, id)) {
-                        tris.push(t);
+                for z in cell(lo.z)..=cell(hi.z) {
+                    if let Some(list) = self.cells.get(&(x, y, z)) {
+                        for &(slot, id) in list {
+                            check_entry(slot, id);
+                        }
                     }
                 }
             }
+        }
+        for &(slot, id) in &self.large {
+            check_entry(slot, id);
         }
         Near { tris }
     }

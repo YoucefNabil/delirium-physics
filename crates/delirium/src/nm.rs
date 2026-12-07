@@ -359,12 +359,15 @@ pub struct Agent {
     pub fallen: bool,
     pub msgs: crate::msg::State,
     pub(crate) ch: Option<crate::nmrs::Character>,
+    ch_snap: Option<crate::nmrs::Character>,
     pub lean_bias: f32,
     pub assist: Option<BalanceAssist>,
     pub hip_yaw: (f32, f32),
     pub legs: (f32, f32),
     pub strength: f32,
     pub most: f32,
+    /// Continuous activePose blending toward `incoming` on masked joints: (joint bitmask, weight 0..1, target stiffness)
+    pub(crate) pose_blend: Option<(u32, f32, f32)>,
 }
 
 pub(crate) const LEG_PAIRS: [(usize, usize); 7] = [(1, 4), (1, 5), (2, 4), (2, 5), (2, 6), (3, 5), (3, 6)];
@@ -381,6 +384,16 @@ pub(crate) fn game_pairs(pairs: impl Iterator<Item = (usize, usize)>, hands_back
     let mut v: Vec<_> = pairs.map(|(a, b)| if LEG_PAIRS.contains(&(b, a)) || hands_back && HAND_PAIRS.contains(&(a, b)) { (b, a) } else { (a, b) }).collect();
     v.sort();
     v
+}
+
+fn snap_ch<'a>(slot: &'a mut Option<crate::nmrs::Character>, ch: &crate::nmrs::Character) -> &'a crate::nmrs::Character {
+    match slot {
+        Some(dst) => {
+            dst.clone_from(ch);
+            dst
+        }
+        None => slot.insert(ch.clone()),
+    }
 }
 
 impl Agent {
@@ -410,12 +423,13 @@ impl Agent {
         let mut a = Agent { doll, msgs: Default::default(), push: vec![], contact_wake: false, roles, zero, pelvis_up, facing, random: Random::new((seed * 1000.0) as u32 + 1), time: 0.0,
                 stiffness: (10.0, 1.0), relax: None, config: ConfigureBalance::default(), feedback: vec![], balance: None, lean: None,
                 shot: None, nm_shot: None, nm_hit: None, nm_hit_next: vec![], nm_relax: None, nm_head: Default::default(), nm_cf: None, nm_cf_msg: None, nm_twist: Default::default(), hands_back: false, nm_fl: Default::default(), nm_fl_msg: None, nm_bw: None, nm_bw_msg: None, extras: Default::default(), nm_aw: Default::default(), nm_aw_msg: None, nm_pd: Default::default(), nm_pd_msg: None, nm_bf: Default::default(), nm_bf_msg: None, incoming: vec![], incoming_prev: vec![], incoming_state: 0, incoming_v_ref: Vec3::ZERO, nm_ru: Default::default(), nm_ru_msg: None, nm_rds: Default::default(), nm_rds_msg: None, rds_on: false, bb_on: false, nm_pa: Default::default(), nm_pa_msg: None, nm_gr: Default::default(), obstacles: vec![], nm_gr_msg: None, nm_br: Default::default(), nm_br_msg: None, nm_br_started: None, nm_hf: Default::default(), nm_hf_msg: None, nm_fow: Default::default(), nm_fow_msg: None, catch_fall: None, flinch: None, writhe: None, windmill: None, pedal: None, roll_up: None,
-                brace: None, head_look: vec![], shot_look: false, eff_override: vec![], nm_dt: None, held: None, held_eff: vec![], nm_shot_started: None, fallen: false, task_look: None, lean_bias: -0.22, assist: None, hip_yaw: crate::nmdbm::CHAR_YAW, legs: (crate::nmdbm::CHAR_LEGS.0 * build.parts[0].grown, crate::nmdbm::CHAR_LEGS.1 * build.parts[0].grown), strength: 1.0, most: build.parts.first().filter(|p| p.heft != 1.0 || p.grown != 1.0).map_or(1.0, |p| p.heft * p.size.powi(3) * p.grown),
+                brace: None, head_look: vec![], shot_look: false, eff_override: vec![], nm_dt: None, held: None, held_eff: vec![], nm_shot_started: None, fallen: false, task_look: None, lean_bias: -0.22, assist: None, hip_yaw: crate::nmdbm::CHAR_YAW, legs: (crate::nmdbm::CHAR_LEGS.0, crate::nmdbm::CHAR_LEGS.1 * build.parts[0].grown), strength: 1.0, most: build.parts.first().filter(|p| p.heft != 1.0 || p.grown != 1.0).map_or(1.0, |p| p.heft * p.size.powi(3) * p.grown),
                 ch: crate::nmrs::ASSET[build.nm].get().and_then(|a| crate::nmrs::joints(build, a)).map(|j| {
                     let mut c = crate::nmrs::Character::new(j, &frames);
                     c.mode = if build.nm == crate::nmrs::MARGE { 2 } else { 1 };
                     c
-                }) };
+                }),
+                ch_snap: None, pose_blend: None };
         a.nm_bw = a.ch.as_mut().map(crate::nmbw::Writhe::new);
         if build.nm == crate::nmrs::MARGE {
             (a.legs, a.hip_yaw) = (crate::nmdbm::MARGE_LEGS, crate::nmdbm::MARGE_YAW);
@@ -451,6 +465,7 @@ impl Agent {
         self.head_look.clear();
         self.shot_look = false;
         self.relax = None;
+        self.pose_blend = None;
         self.doll.unpin();
         if let Some(ch) = self.ch.as_mut() {
             let frames: Vec<Transform> = self.doll.frames().collect();
@@ -478,6 +493,52 @@ impl Agent {
         for j in mask.map_or_else(|| (0..n).collect(), crate::nmrs::Character::mask).into_iter().filter(|&j| j < n) {
             ch.eff[j].desired = ch.incoming_angle(j, &m);
         }
+    }
+
+    /// Smoothly blends masked joints toward `self.incoming` after behaviours on every substep.
+    /// `weight <= 0` turns it off; `stiffness > 0` blends joint stiffness toward that target.
+    pub fn set_active_pose(&mut self, mask: Option<&str>, weight: f32, stiffness: f32) {
+        if !(weight > 0.0) || !weight.is_finite() {
+            self.pose_blend = None;
+            return;
+        }
+        let mut bits = 0u32;
+        if let Some(ms) = mask {
+            for j in crate::nmrs::Character::mask(ms) {
+                if j < 32 {
+                    bits |= 1u32 << j;
+                }
+            }
+        } else {
+            bits = (1u32 << 20) - 1;
+        }
+        if bits == 0 {
+            self.pose_blend = None;
+            return;
+        }
+        let s = if stiffness.is_finite() && stiffness > 0.0 { stiffness.clamp(1.0, 20.0) } else { 0.0 };
+        self.pose_blend = Some((bits, weight.clamp(0.0, 1.0), s));
+    }
+
+    /// RMS joint-angle error (radians) between the agent's current pose and `self.incoming` on `mask`.
+    pub fn pose_error(&self, mask: Option<&str>) -> f32 {
+        let Some(ch) = self.ch.as_ref().filter(|_| !self.incoming.is_empty()) else { return 0.0 };
+        let n = ch.eff.len();
+        let frames: Vec<Transform> = self.doll.frames().collect();
+        let rows = crate::nmrs::incoming_rows(self.doll.nm, &self.incoming);
+        let joints: Vec<usize> = mask.map_or_else(|| (0..n).collect(), crate::nmrs::Character::mask);
+        let (mut sum_sq, mut count) = (0.0f32, 0u32);
+        for j in joints.into_iter().filter(|&j| j < n) {
+            let cur = ch.actual(j, &frames);
+            let tgt = ch.incoming_angle(j, &rows);
+            let dims = if ch.joints[j].three { 3 } else { 1 };
+            for k in 0..dims {
+                let d = tgt[k] - cur[k];
+                sum_sq += d * d;
+                count += 1;
+            }
+        }
+        if count > 0 { (sum_sq / count as f32).sqrt() } else { 0.0 }
     }
 
     pub(crate) fn incoming_pose(&mut self, dt: f32) {
@@ -1186,18 +1247,78 @@ impl Agent {
         }
     }
 
-    pub fn step_follow(&mut self, build: &Build, world: &Collision, dt: f32, obstacles: &[Obstacle], others: &[Capsule]) {
+    pub fn flush_outbox(&mut self, build: &Build, world: &Collision) {
+        if self.extras.outbox.is_empty() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.extras.outbox);
+        for l in lines {
+            if l.starts_with("#say ") {
+                if self.extras.outbox.len() >= 64 {
+                    self.extras.outbox.remove(0);
+                }
+                self.extras.outbox.push(l);
+            } else {
+                let _ = crate::msg::send_line(self, build, world, &l);
+            }
+        }
+    }
+
+    pub fn high_falling(&self) -> bool {
+        self.nm_hf.active()
+    }
+
+    pub fn step_follow(&mut self, build: &Build, world: &Collision, dt: f32, obstacles: &[Obstacle], _others: &[Capsule]) {
         self.feedback.clear();
+        self.doll.probe_follow_contacts(build, world, obstacles);
         let n = substeps(dt);
+        let h = dt / n as f32;
+        if n == 1 {
+            self.behave(build, world, h, obstacles);
+            self.flush_outbox(build, world);
+            if let Some(held) = self.physics_drive(build, h) {
+                self.doll.step_follow_fast(build, h, held.drive());
+                self.physics_done(h);
+            }
+            return;
+        }
+        let parts = build.parts.len();
+        let mut sum_out = vec![(Vec3::ZERO, Vec3::ZERO); parts];
+        let mut sum_ext = vec![Vec3::ZERO; parts];
+        let mut sum_acc = vec![Vec3::ZERO; parts];
+        let mut sum_jt = vec![Vec3::ZERO; parts];
+        let mut count = 0u32;
         for _ in 0..n {
-            self.behave(build, world, dt / n as f32, obstacles);
-            self.physics(build, world, dt / n as f32, obstacles, others);
+            self.behave(build, world, h, obstacles);
+            self.flush_outbox(build, world);
+            if let Some(held) = self.physics_drive(build, h) {
+                self.doll.step_follow_fast(build, h, held.drive());
+                self.physics_done(h);
+                for k in 0..parts {
+                    sum_out[k].0 += self.doll.out[k].0;
+                    sum_out[k].1 += self.doll.out[k].1;
+                    sum_ext[k] += self.doll.ext_torque[k];
+                    sum_acc[k] += self.doll.joint_accel[k];
+                    sum_jt[k] += self.doll.joint_torque[k];
+                }
+                count += 1;
+            }
+        }
+        if count > 1 {
+            let inv = 1.0 / count as f32;
+            for k in 0..parts {
+                self.doll.out[k] = (sum_out[k].0 * inv, sum_out[k].1 * inv);
+                self.doll.ext_torque[k] = sum_ext[k] * inv;
+                self.doll.joint_accel[k] = sum_acc[k] * inv;
+                self.doll.joint_torque[k] = sum_jt[k] * inv;
+            }
         }
     }
 
     pub(crate) fn substep(&mut self, build: &Build, world: &Collision, dt: f32, obstacles: &[Obstacle], others: &[Capsule]) {
         self.physics(build, world, dt, obstacles, others);
         self.behave(build, world, dt, obstacles);
+        self.flush_outbox(build, world);
     }
 
     pub(crate) fn physics(&mut self, build: &Build, world: &Collision, dt: f32, obstacles: &[Obstacle], others: &[Capsule]) {
@@ -1229,6 +1350,7 @@ impl Agent {
             }
             for (a, _, b, ob, _) in agents.iter_mut() {
                 a.behave(b, world, h, ob);
+                a.flush_outbox(b, world);
             }
         }
     }
@@ -1285,8 +1407,8 @@ impl Agent {
         let mut brace_started = crate::nmbr::BraceOut::default();
         if let (Some(ch), true, Some(Some(_))) = (self.ch.as_mut(), nm_tick, &self.nm_br_msg) {
             let Some(Some(p)) = self.nm_br_msg.take() else { unreachable!() };
-            let snap = ch.clone();
-            let body = crate::nmdbm::Body { ch: &snap, build, doll: &self.doll, frames: &frames };
+            let snap = snap_ch(&mut self.ch_snap, ch);
+            let body = crate::nmdbm::Body { ch: snap, build, doll: &self.doll, frames: &frames };
             let mut c = crate::nmshot::Ctx::new(&mut *ch, &body, &mut brace_out, false);
             let dbm = self.balance.as_mut().and_then(|b| b.dbm.as_mut());
             let mut k = crate::nmbr::Kids { head: &mut self.nm_head, twist: &mut self.nm_twist, pedal: &mut self.nm_pd,
@@ -1312,7 +1434,7 @@ impl Agent {
                         if d.held {
                             d.activate(ch);
                             self.balance = Some(Balance { params, dbm: Some(d), bb: None, feet: [Foot::Planted(Transform::IDENTITY); 2], steps: 0,
-                                                          stand_height: d.p.pelvis_height.max(0.7), stepping: 0, still: 0.0 });
+                                                          stand_height: d.p.pelvis_height.max(0.25), stepping: 0, still: 0.0 });
                         }
                     }
                 }
@@ -1361,8 +1483,8 @@ impl Agent {
                     }
                 };
                 if let Some(bb) = b.bb.as_mut() {
-                    let snap = ch.clone();
-                    let body = crate::nmdbm::Body { ch: &snap, build, doll: &self.doll, frames: &frames };
+                    let snap = snap_ch(&mut self.ch_snap, ch);
+                    let body = crate::nmdbm::Body { ch: snap, build, doll: &self.doll, frames: &frames };
                     let spine = bb.p.head_look_always_timeout;
                     if let Some(x) = self.assist {
                         bb.p.head_look_always_timeout *= x.spine_stiffness;
@@ -1382,8 +1504,8 @@ impl Agent {
                     catch = out.catch_fall;
                 }
             } else if let Some(bb) = b.bb.as_mut() {
-                let snap = ch.clone();
-                let body = crate::nmdbm::Body { ch: &snap, build, doll: &self.doll, frames: &frames };
+                let snap = snap_ch(&mut self.ch_snap, ch);
+                let body = crate::nmdbm::Body { ch: snap, build, doll: &self.doll, frames: &frames };
                 let out = bb.tick(ch, &body, obstacles, b.stepping, false, self.catch_fall.is_some(), dt);
                 if let Some(k) = out.step_clamp {
                     self.config.step_clamp_scale = k;
@@ -1402,8 +1524,8 @@ impl Agent {
             self.catch_fall(CatchFall { torso_stiffness: torso, legs_stiffness: legs, arms_stiffness: arms, z_axis_spin_reduction: 0.0 });
             let before = walk_actives!(self);
             if let (Some(p), Some(ch)) = (self.nm_cf_msg.take(), self.ch.as_mut()) {
-                let snap = ch.clone();
-                let body = crate::nmdbm::Body { ch: &snap, build, doll: &self.doll, frames: &frames };
+                let snap = snap_ch(&mut self.ch_snap, ch);
+                let body = crate::nmdbm::Body { ch: snap, build, doll: &self.doll, frames: &frames };
                 let mut out = crate::nmshot::Out::default();
                 let mut c = crate::nmshot::Ctx::new(&mut *ch, &body, &mut out, dbm_lost);
                 start_catch_fall(&mut self.nm_cf, p, &mut c, &mut self.nm_head, &mut self.nm_twist);
@@ -1419,8 +1541,8 @@ impl Agent {
         let mut stop_dbm = false;
         let mut hf_balance = None;
         if let Some(ch) = self.ch.as_mut().filter(|_| nm_tick) {
-            let snap = ch.clone();
-            let body = crate::nmdbm::Body { ch: &snap, build, doll: &self.doll, frames: &frames };
+            let snap = snap_ch(&mut self.ch_snap, ch);
+            let body = crate::nmdbm::Body { ch: snap, build, doll: &self.doll, frames: &frames };
             let mut c = crate::nmshot::Ctx::new(&mut *ch, &body, &mut brace_out, dbm_lost);
             let before = walk_actives!(self);
             let dbm = self.balance.as_mut().and_then(|b| b.dbm.as_mut());
@@ -1473,8 +1595,8 @@ impl Agent {
             shot_out.force(self.roles.pelvis, d.push);
         }
         if let Some(ch) = self.ch.as_mut().filter(|_| nm_tick) {
-            let snap = ch.clone();
-            let body = crate::nmdbm::Body { ch: &snap, build, doll: &self.doll, frames: &frames };
+            let snap = snap_ch(&mut self.ch_snap, ch);
+            let body = crate::nmdbm::Body { ch: snap, build, doll: &self.doll, frames: &frames };
             if let Some((pos, k)) = shot_out.spine_twist {
                 if !self.nm_twist.active {
                     self.nm_twist = Default::default();
@@ -1712,6 +1834,30 @@ impl Agent {
                 (d.p.taper, d.acc, d.knee_scale) = (false, acc, knee);
             }
         }
+        if let Some((bits, w, stiff)) = self.pose_blend.filter(|(_, w, _)| *w > 0.0) {
+            if !self.incoming.is_empty() {
+                if let Some(ch) = self.ch.as_mut() {
+                    let rows = crate::nmrs::incoming_rows(self.doll.nm, &self.incoming);
+                    for j in 0..ch.eff.len().min(32) {
+                        if (bits & (1u32 << j)) == 0 {
+                            continue;
+                        }
+                        let tgt = ch.incoming_angle(j, &rows);
+                        for k in 0..3 {
+                            ch.eff[j].desired[k] += (tgt[k] - ch.eff[j].desired[k]) * w;
+                        }
+                        if stiff > 0.0 {
+                            let s = ch.eff[j].strength.sqrt();
+                            let s_new = s + (stiff - s) * w;
+                            let d_ratio = if s > 1e-3 { ch.eff[j].damping / (2.0 * s) } else { 1.0 };
+                            let d_new = (d_ratio + (1.0 - d_ratio) * w).clamp(0.5, 1.5);
+                            ch.eff[j].set_stiffness(s_new, d_new, None);
+                        }
+                        ch.eff[j].oppose_gravity = ch.eff[j].oppose_gravity.max(1.5 * w);
+                    }
+                }
+            }
+        }
         let dt = phys_dt;
         let mut m: Vec<Muscle> = match self.ch.as_mut() {
             Some(ch) => ch.muscles(Muscle { target: self.zero[self.roles.pelvis], stiffness: 0.0, damping: 0.0 }),
@@ -1739,15 +1885,18 @@ impl Agent {
         let (mut torque, mut force, mut push) = (vec![], vec![], vec![]);
         if let Some(ch) = self.ch.as_mut() {
             let mut yaw = ch.foot_yaw;
-            let snap = ch.clone();
-            let body = crate::nmdbm::Body { ch: &snap, build, doll: &self.doll, frames: &frames };
-            torque = crate::nmdbm::foot_yaw(&body, &mut yaw, dt);
-            let og = crate::nmdbm::oppose_gravity(&body, snap.attached);
-            for (t, g) in torque.iter_mut().zip(og) {
-                *t += g;
-            }
-            if let Some((k, _)) = ch.stabilise {
-                push = crate::nmdbm::stabilise(&body, k, dt);
+            let attached = ch.attached;
+            let stabilise = ch.stabilise;
+            {
+                let body = crate::nmdbm::Body { ch: &*ch, build, doll: &self.doll, frames: &frames };
+                torque = crate::nmdbm::foot_yaw(&body, &mut yaw, dt);
+                let og = crate::nmdbm::oppose_gravity(&body, attached);
+                for (t, g) in torque.iter_mut().zip(og) {
+                    *t += g;
+                }
+                if let Some((k, _)) = stabilise {
+                    push = crate::nmdbm::stabilise(&body, k, dt);
+                }
             }
             ch.foot_yaw = yaw;
             ch.attached = None;

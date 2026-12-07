@@ -46,8 +46,16 @@ NM_API int32_t nm_part_name(int32_t i, char* buf, int32_t len);
 NM_API NmWorld* nm_world_create(void);
 NM_API void nm_world_destroy(NmWorld* w);
 NM_API int32_t nm_world_add_mesh(NmWorld* w, const float* positions, int32_t vertices, const uint32_t* triangles, int32_t count, const uint8_t* materials);
+/* Adds or replaces a keyed mesh chunk in world `w` (for streaming cells / dynamic world patches without rebuilding the whole world). */
+NM_API int32_t nm_world_set_mesh(NmWorld* w, uint64_t id, const float* positions, int32_t vertices, const uint32_t* triangles, int32_t count, const uint8_t* materials);
+/* Removes a keyed mesh chunk added with `nm_world_set_mesh`. */
+NM_API int32_t nm_world_remove_mesh(NmWorld* w, uint64_t id);
 NM_API int32_t nm_world_add_floor(NmWorld* w, float x, float y, float z, float half);
 NM_API int32_t nm_world_set_boxes(NmWorld* w, const float* boxes, int32_t count);
+/* Sets per-box angular velocities (rad/s, `count` x 3 floats) for dynamic boxes previously set via `nm_world_set_boxes`. */
+NM_API int32_t nm_world_set_box_spins(NmWorld* w, const float* spins, int32_t count);
+/* Sets solid static box walls (`count` x 10 floats: centre xyz, quat xyzw, half-extents xyz). Blocks fast bodies from either side without counting as moving obstacles or car hits. `count` 0 clears. */
+NM_API int32_t nm_world_set_walls(NmWorld* w, const float* walls, int32_t count);
 NM_API int32_t nm_set_surface(int32_t material, float friction, float elasticity);
 NM_API int32_t nm_world_triangle_count(const NmWorld* w);
 NM_API int32_t nm_world_raycast(const NmWorld* w, const float* from, const float* dir, float len, float* dist, float* normal);
@@ -95,6 +103,10 @@ NM_API int32_t nm_agent_get_part_inv_inertia(const NmAgent* a, int32_t i, float*
 NM_API int32_t nm_agent_set_part_state(NmAgent* a, int32_t i, const float* pos, const float* rot, const float* vel, const float* angvel);
 NM_API int32_t nm_agent_set_part_states(NmAgent* a, const float* states, int32_t parts);
 NM_API int32_t nm_agent_set_incoming_transforms(NmAgent* a, const float* transforms, int32_t parts);
+/* Continuously blends masked joints toward the last `nm_agent_set_incoming_transforms` pose after behaviours on every substep (e.g. mask `"ub"` to muscle upper body back into animation stance while `bodyBalance` keeps balancing legs). `weight <= 0` turns it off; `stiffness > 0` blends joint stiffness toward that target (`0` keeps behaviour stiffness). */
+NM_API int32_t nm_agent_set_active_pose(NmAgent* a, const char* mask, float weight, float stiffness);
+/* RMS joint-angle error (radians) between the agent's current pose and `incoming` on `mask` (null: full body). Returns `< 0` on invalid agent. */
+NM_API float nm_agent_pose_error(const NmAgent* a, const char* mask);
 /* The pose the agent's muscles and balance hold (its "zero pose"), from every part's world transform (7 floats each: position, quaternion xyzw). By default it is the build's own pose; a host game sets its animation's pose here, once or every frame, so the body keeps that posture instead of the build's. */
 NM_API int32_t nm_agent_set_zero_pose(NmAgent* a, const float* transforms, int32_t parts);
 NM_API int32_t nm_agent_get_part_drive(const NmAgent* a, int32_t i, float* force, float* torque);
@@ -104,6 +116,8 @@ NM_API int32_t nm_agent_get_joint_accels(const NmAgent* a, float* out, int32_t p
 /* Every part's torque from behaviours acting on the part itself (3 floats each, world, N m): a shot's spin, electrocute's jolts. Not the muscles' (nm_agent_get_joint_accels): a FOLLOW host turns its own body by this on top of them. */
 NM_API int32_t nm_agent_get_part_ext_torques(const NmAgent* a, float* out, int32_t parts);
 NM_API int32_t nm_agent_get_part_contact(const NmAgent* a, int32_t i);
+/* Supplies actual host physics surface contact flags for FOLLOW mode (1 byte per part: non-zero = touching ground/wall). When called before `nm_agent_step`, FOLLOW mode uses these directly instead of probing Delirium's triangle mesh. */
+NM_API int32_t nm_agent_set_part_contacts(NmAgent* a, const uint8_t* flags, int32_t parts);
 NM_API int32_t nm_agent_get_com(const NmAgent* a, float* pos, float* vel);
 NM_API float nm_agent_get_mass(const NmAgent* a);
 NM_API float nm_agent_get_kinetic_energy(const NmAgent* a);
@@ -133,6 +147,14 @@ NM_API int32_t nm_msg_send(NmAgent* a, const NmWorld* w);
 NM_API int32_t nm_msg_cancel(NmAgent* a);
 NM_API int32_t nm_agent_get_param(const NmAgent* a, const char* message, const char* param, float* out);
 NM_API int32_t nm_agent_get_param_string(const NmAgent* a, const char* message, const char* param, char* buf, int32_t len);
+/* Sends a message formatted as text (`"highFall start=true bodyStiffness=12"`). */
+NM_API int32_t nm_msg_send_text(NmAgent* a, const NmWorld* w, const char* line);
+/* Scales every muscle's strength on this agent (1 = default; >1 for heavy/armored/boss NPCs, <1 for weak ones). */
+NM_API int32_t nm_agent_set_strength(NmAgent* a, float strength);
+NM_API float nm_agent_get_strength(const NmAgent* a);
+/* When on (1), queued impulses follow a part moved by `nm_agent_set_part_state[s]` instead of levering around its old position. */
+NM_API int32_t nm_set_carry_pushes(int32_t on);
+NM_API int32_t nm_agent_is_high_falling(const NmAgent* a);
 NM_API int32_t nm_agent_is_balancing(const NmAgent* a);
 /* The balancer's stepping foot: 0 none, 1 left, 2 right; -1 when not balancing. */
 NM_API int32_t nm_agent_balance_stepping(const NmAgent* a);

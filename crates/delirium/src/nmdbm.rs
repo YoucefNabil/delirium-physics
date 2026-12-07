@@ -185,6 +185,11 @@ pub struct Params {
     pub low_abort: bool,
     pub contact: [bool; 2],
     pub assist: Option<Assist>,
+    pub scale: f32,
+}
+
+fn pscale(p: &Params) -> f32 {
+    if p.scale > 0.0 { p.scale } else { 1.0 }
 }
 
 /// A trained helper's adjustments for one tick (delirium-sdk helper.rs); None leaves the balancer as built. The env
@@ -379,14 +384,14 @@ fn support_at(pc: Vec3, l: &M34, r: &M34, w: f32, len: f32, up: Vec3) -> (f32, V
     }
 }
 
-fn reach(t: Vec3, up: Vec3, pelvis: &M34, f1: f32, f2: f32) -> Vec3 {
+fn reach(t: Vec3, up: Vec3, pelvis: &M34, f1: f32, f2: f32, scale: f32) -> Vec3 {
     let uc = sdot(up, pelvis.c, b"yzx");
     let fwd = vnorm(shz(pelvis.c, up, b"yzx"));
     let side = fwd.vx(up);
-    let centre = side.mul_add(Vec3::splat(sdot(up, pelvis.b, b"zyx") * 0.4), fwd.mul_add(Vec3::splat(uc * 0.4), pelvis.d));
+    let centre = side.mul_add(Vec3::splat(sdot(up, pelvis.b, b"zyx") * (0.4 * scale)), fwd.mul_add(Vec3::splat(uc * (0.4 * scale)), pelvis.d));
     let centre = up.mul_add(Vec3::splat(sdot(t, up, b"yxz") - sdot(centre, up, b"zyx")), centre);
     let rel = t - centre;
-    let (x, y) = (sdot(rel, fwd, b"yzx") * (1.0 / (f1 * 1.5)), sdot(rel, side, b"zyx") * (1.0 / (f2 * 2.5)));
+    let (x, y) = (sdot(rel, fwd, b"yzx") * (1.0 / (f1 * 1.5 * scale)), sdot(rel, side, b"zyx") * (1.0 / (f2 * 2.5 * scale)));
     let r = y.fma(y, x * x).sqrt();
     let s = (1.0 / (r + 1e-6)).min(1.0);
     let (x, y) = (sdot(rel, fwd, b"yzx"), sdot(rel, side, b"zyx"));
@@ -459,6 +464,10 @@ fn decide(s: &Snap, f: &mut Feet) {
 }
 
 pub fn foot_placement(p: &Params, s: &Snap, f: &mut Feet) {
+    foot_placement_on(p, s, f, None);
+}
+
+fn foot_placement_on(p: &Params, s: &Snap, f: &mut Feet, world: Option<&Collision>) {
     let up = p.up;
     f.height = [sdot(p.target[0], up, b"zyx"), sdot(p.target[1], up, b"zyx")];
     f.pos[0] = sat(s.legs[0].foot.m.d, up, f.height[0], b"zyx");
@@ -485,10 +494,11 @@ pub fn foot_placement(p: &Params, s: &Snap, f: &mut Feet) {
         Some(kt) => sat(s.hvel.mul_add(Vec3::splat(kt * tc), s.com), up, sdot(f.centre, up, b"zyx"), b"yxz"),
         None => pc,
     };
-    let inside = support(pt, &s.legs[0].foot, &s.legs[1].foot, 0.05, 0.15, up) > p.p172;
+    let sc = pscale(p);
+    let inside = support(pt, &s.legs[0].foot, &s.legs[1].foot, 0.05 * sc, 0.15 * sc, up) > p.p172;
     f.flags = (f.flags & !4) | (inside as u8) << 2;
     let (lpos, rpos) = (s.legs[0].foot.m.d, s.legs[1].foot.m.d);
-    if f.flags & 4 != 0 && slen(shz(rpos - lpos, up, b"yzx"), b"zyx") > p.foot_width + 0.2 {
+    if f.flags & 4 != 0 && slen(shz(rpos - lpos, up, b"yzx"), b"zyx") > p.foot_width + 0.2 * sc {
         f.flags &= !4;
     }
     let (a, c, so) = (s.m.a, s.m.c, p.step_offset);
@@ -516,14 +526,14 @@ pub fn foot_placement(p: &Params, s: &Snap, f: &mut Feet) {
     if !contact {
         f.flags |= 16;
     }
-    f.centre = s.hvel.mul_add(Vec3::splat(0.15), s.com);
-    t = reach(t, up, &s.pelvis.m, p.step_clamp * leg.hip.half_lean1, p.step_clamp * leg.hip.half_lean2);
+    f.centre = s.hvel.mul_add(Vec3::splat(0.15 * sc.sqrt()), s.com);
+    t = reach(t, up, &s.pelvis.m, p.step_clamp * leg.hip.half_lean1, p.step_clamp * leg.hip.half_lean2, sc);
     let fp = leg.foot.m.d;
     let dir_t = vnorm(shz(t - f.start, up, b"yxz"));
     let ahead = sdot(t, dir_t, b"zyx") - sdot(fp, dir_t, b"zyx");
     let closing = sdot(s.vel, dir_t, b"zyx") - sdot(leg.foot.v, dir_t, b"zyx");
     let left_frac = slen(shz(t - fp, up, b"zyx"), b"zyx") / (slen(shz(f.start - fp, up, b"zyx"), b"zyx") + 1e-6);
-    let sole = fp - leg.foot.m.c * 0.2 * 0.5;
+    let sole = fp - leg.foot.m.c * (0.2 * sc) * 0.5;
     let passed = slen(shz(sole - f.prev_target, up, b"zyx"), b"yxz") > slen(shz(f.prev_sole - t, up, b"zyx"), b"zyx");
     let mut speed = (slen(shz(f.prev_sole - f.prev_target, up, b"zyx"), b"yxz") - slen(shz(sole - t, up, b"zyx"), b"yxz")) / p.dt;
     f.prev_target = t;
@@ -537,19 +547,42 @@ pub fn foot_placement(p: &Params, s: &Snap, f: &mut Feet) {
     let tilt = 1.5 / (sdot(n, up, b"zyx") + 0.5);
     let toe = sdot(n, c2, b"zyx");
     let room = hip_room(&leg.hip, r80, r84, r88, r92);
-    let mut h = toe.abs().min(1.0).fma(0.1, lift).min(room);
+    let mut h = toe.abs().min(1.0).fma(0.1 * sc, lift).min(room * sc);
     let mut g = p.target[i];
     if f.flags & 16 == 0 {
-        h += 0.07;
+        h += 0.07 * sc;
         g = p.gup.mul_add(Vec3::splat(sdot(p.gup, f.start - g, b"zyx").max(0.0)), g);
     }
-    let h = g.x.fma(up.x, g.z.fma(up.z, tilt.fma(h, g.y * up.y)));
+    let mut h = g.x.fma(up.x, g.z.fma(up.z, tilt.fma(h, g.y * up.y)));
+    if let Some(w) = world.filter(|_| p.contact[i]) {
+        // Measure terrain rise strictly along true world vertical `p.gup` (not lean-tilted `p.up`),
+        // so leanInDirection on a flat floor never looks like a slope (strict bit-identical flat parity).
+        let gup = p.gup;
+        let g_z = sdot(gup, g, b"zyx");
+        let top_z = g_z.max(sdot(gup, fp, b"zyx")) + 0.45 * sc;
+        let ray = 0.90 * sc;
+        let mut peak_z = g_z;
+        for pt in [(fp + t1) * 0.5, t1] {
+            let start = sat(pt, gup, top_z, b"zyx");
+            if let Some((at, _)) = w.segment(start, start - gup * ray) {
+                peak_z = peak_z.max(sdot(gup, at, b"zyx") + 0.03 * sc);
+            }
+        }
+        let rise = peak_z - g_z;
+        if rise > 0.04 * sc && ahead > 0.04 * sc {
+            let arc = (left_frac / 0.6).clamp(0.0, 1.0);
+            let need = sdot(up, g, b"zyx") + rise + (0.06 * sc) * arc;
+            if need > h {
+                h = need.min(sdot(up, g, b"zyx") + 0.35 * sc);
+            }
+        }
+    }
     if toe < 0.0 || passed {
         speed = -1.0;
     }
     let t2 = sat(t1, up, h, b"yxz");
-    let t3 = reach(t2 + clamp_length(shz(t2 - f.pos[i], up, b"zyx"), 0.0, 0.1), up, &s.pelvis.m,
-                   p.step_clamp * leg.hip.half_lean1, p.step_clamp * leg.hip.half_lean2);
+    let t3 = reach(t2 + clamp_length(shz(t2 - f.pos[i], up, b"zyx"), 0.0, 0.1 * sc), up, &s.pelvis.m,
+                   p.step_clamp * leg.hip.half_lean1, p.step_clamp * leg.hip.half_lean2, sc);
     f.pos[i] = t3;
     let mid = (t3 + stance) * 0.5;
     f.centre = up.mul_add(Vec3::splat(sdot(mid, up, b"yzx") - sdot(f.centre, up, b"yzx")), f.centre);
@@ -611,12 +644,15 @@ pub fn pelvis_control(p: &Params, s: &Snap, pv: &mut Pelvis) {
     }
     let hz = shz(s.m.c, up, b"zyx");
     let hx = shz(-s.m.a, up, b"xyz");
-    let d = s.com - pv.centre;
+    let sc = pscale(p);
+    let d = if sc == 1.0 { s.com - pv.centre } else { (s.com - pv.centre) / sc };
+    let hv = if sc == 1.0 { s.hvel } else { s.hvel / sc.sqrt() };
     let a = (-sdot(d, hz, b"yxz")).clamp(-0.075, 0.15);
     let b = -sdot(d, hx, b"zyx");
-    let c = -sdot(s.hvel, hz, b"zyx");
-    let e = -sdot(s.hvel, hx, b"yzx");
-    let f4 = p.lead * 476.0;
+    let c = -sdot(hv, hz, b"zyx");
+    let e = -sdot(hv, hx, b"yzx");
+    let lead_norm = if sc == 1.0 { p.lead } else { p.lead / sc.sqrt() };
+    let f4 = lead_norm * 476.0;
     if both {
         pv.p52 = p.dt.fma(a, pv.p52).clamp(p.lean_bias - 0.1, p.lean_bias + 0.1);
         pv.p56 = p.dt.fma(b, pv.p56).clamp(-0.1, 0.1);
@@ -825,7 +861,8 @@ pub fn balance_solve(p: &Params, f: &Feet, pv: &Pelvis, s: &mut Snap) {
     }
     let lean = pv.out[0].clamp(-0.2, 0.2);
     s.spine.desired[1] = lean;
-    s.height = r * p.leg_length - (sdot(f.centre, up, b"yzx") - low) + if lp && rp { 0.0 } else { 0.03 };
+    let sc = pscale(p);
+    s.height = r * p.leg_length - (sdot(f.centre, up, b"yzx") - low) + if lp && rp { 0.0 } else { 0.03 * sc };
     let mut target = t;
     let mut normal = p.normal;
     if lp || rp {
@@ -849,7 +886,7 @@ pub fn balance_solve(p: &Params, f: &Feet, pv: &Pelvis, s: &mut Snap) {
         for (i, planted) in [lp, rp].into_iter().enumerate() {
             if planted {
                 let hip = &s.legs[i].hip;
-                let t1 = reach(t[i], up, &pdm, p.step_clamp * hip.half_lean1, p.step_clamp * hip.half_lean2);
+                let t1 = reach(t[i], up, &pdm, p.step_clamp * hip.half_lean1, p.step_clamp * hip.half_lean2, sc);
                 target[i] = crate::vm4(cm[0], cm[1], cm[2], cd, t1);
                 let col = |k: usize| Vec3::new(cm[0][k], cm[1][k], cm[2][k]);
                 normal[i] = Vec3::new(col(0).vd(p.normal[i]), col(1).vd(p.normal[i]), col(2).vd(p.normal[i]));
@@ -865,7 +902,8 @@ pub fn balance_solve(p: &Params, f: &Feet, pv: &Pelvis, s: &mut Snap) {
                             w: 1.0, reach: 0.0, lift: 0.0, swing: !planted, free: false };
         if !planted {
             let ahead = target[i] - (lfoot_v - p.gvel[0]).mul_add(Vec3::splat(0.05), leg.foot.m.d);
-            (c.lead, c.reach, c.lift) = (p.p168, 5.0, sdot(up, ahead, b"yxz").fma(4.0, 0.1).clamp(0.15, 0.6));
+            let ahead_z = if sc == 1.0 { sdot(up, ahead, b"yxz") } else { sdot(up, ahead, b"yxz") / sc };
+            (c.lead, c.reach, c.lift) = (p.p168, 5.0, ahead_z.fma(4.0, 0.1).clamp(0.15, 0.6));
             if let Some(u) = knobs().fast.map(|k| k * urgency(s.hvel)).or(p.assist.map(|a| a.fast)) {
                 (c.reach, c.lift) = (c.reach * (1.0 + u), (c.lift * (1.0 - 0.7 * u)).max(0.05));
             }
@@ -1211,17 +1249,20 @@ impl Dbm {
         let pelvis = b.at(b.ch.joints[HIP[0]].parent);
         let (zero, foot) = (|k: usize| b.zero_place(k), ANKLE.map(|j| b.ch.joints[j].child));
         let cu = b.ch.up;
+        let pelvis_height = match zero(0).zip(zero(foot[0])).zip(zero(foot[1])) {
+            Some(((p, l), r)) => sdot(up, p - (l + r) * 0.5, b"zyx"),
+            None => up.vd(pelvis - (l + r) * 0.5),
+        };
+        let raw_scale = pelvis_height / 0.95;
+        let scale = if (raw_scale - 1.0).abs() < 0.12 { 1.0 } else { raw_scale.clamp(0.35, 3.5) };
         let p = Params {
             up, gup: up, dt: 1.0 / 60.0,
-            pelvis_height: match zero(0).zip(zero(foot[0])).zip(zero(foot[1])) {
-                Some(((p, l), r)) => sdot(up, p - (l + r) * 0.5, b"zyx"),
-                None => up.vd(pelvis - (l + r) * 0.5),
-            },
+            pelvis_height,
             hip_dist: slen((b.eff3(HIP[0]).m.d - pelvis).vx(cu), b"zyx"),
             leg_length: c.legs.0, foot_width: c.legs.1, p148: c.hip_yaw.0, p152: c.hip_yaw.1,
-            step_offset: c.legs.1.fma(0.3, 0.08), abort: c.abort, lead: 0.2, p168: 1.0, p172: 0.0, lean_bias: c.lean_bias,
-            step_height: c.step_height, leg_stiffness: c.leg_stiffness, step_clamp: step_clamp(b, c), taper: c.taper,
-            low_abort: c.taper, ..default()
+            step_offset: c.legs.1.fma(0.3, 0.08 * scale), abort: c.abort, lead: 0.2 * scale.sqrt(), p168: 1.0, p172: 0.0, lean_bias: c.lean_bias,
+            step_height: c.step_height * scale, leg_stiffness: c.leg_stiffness, step_clamp: step_clamp(b, c), taper: c.taper,
+            low_abort: c.taper, scale, ..default()
         };
         let f = Feet { pos: [l, r], centre: (l + r) * 0.5, height: [up.vd(l), up.vd(r)], countdown: c.max_steps, flags: 5, ..default() };
         let (fl, fr) = (b.pmat(b.ch.joints[ANKLE[0]].child).m, b.pmat(b.ch.joints[ANKLE[1]].child).m);
@@ -1290,7 +1331,10 @@ impl Dbm {
         let off = horizontal(s.com - l, up).length().min(horizontal(s.com - r, up).length())
             .min(horizontal(s.com - (l + r) * 0.5, up).length());
         (self.event, self.success) = (None, false);
-        if off > self.p.abort * h || (h < 0.5 && self.p.low_abort) || self.f.countdown == -1 {
+        let stand_h = self.p.pelvis_height * self.p.leg_length;
+        let low_h = (stand_h * 0.52).min(0.5);
+        let abort = if self.p.leg_length < 0.85 { self.p.abort / self.p.leg_length.max(0.55) } else { self.p.abort };
+        if off > abort * h || (h < low_h && self.p.low_abort) || self.f.countdown == -1 {
             if knobs().why {
                 eprintln!("WHY off {off:.3} abort*h {:.3} h {h:.3} low {} countdown {}", self.p.abort * h, self.p.low_abort, self.f.countdown);
             }
@@ -1299,7 +1343,7 @@ impl Dbm {
         self.success = slen(s.vel, b"yxz") < 0.25 && slen(s.angvel, b"yxz") < 0.25;
         let x = off / (h * 0.18);
         self.ratio = if x > self.ratio { x } else { (x - self.ratio) * 0.25 + self.ratio };
-        if self.ratio < 1.0 && h > 0.7 && self.f.countdown > 2 {
+        if self.ratio < 1.0 && h > (stand_h * 0.72).min(0.7) && self.f.countdown > 2 {
             self.event = Some(self.ratio);
         }
         true
@@ -1307,13 +1351,15 @@ impl Dbm {
 
     fn probe(&mut self, b: &Body, world: &Collision) {
         let up = self.p.up;
+        let sc = pscale(&self.p);
+        let ray = (self.p.pelvis_height * 1.15).max(1.0);
         for i in 0..2 {
             let start = sat(self.f.pos[i], up, sdot(up, b.joint_pos(KNEE[i]), b"zyx"), b"zyx");
             let old = self.p.target[i];
-            let hit = world.segment(start, start - up);
+            let hit = world.segment(start, start - up * ray);
             self.p.contact[i] = hit.is_some();
             (self.p.target[i], self.p.normal[i]) = match hit {
-                Some((at, n)) => (at + up * 0.03, n),
+                Some((at, n)) => (at + up * (0.03 * sc), n),
                 None => (start - up * (self.p.leg_length * self.p.pelvis_height), up),
             };
             let y = crate::estimate::vrefp(self.p.dt);
@@ -1329,7 +1375,7 @@ impl Dbm {
         if let Some(l) = k.lead {
             self.p.lead = l;
         }
-        self.p.step_height = c.step_height;
+        self.p.step_height = c.step_height * pscale(&self.p);
         self.p.assist = c.assist;
         self.tilt(b);
         let mut s = b.snap(self.p.up);
@@ -1350,7 +1396,7 @@ impl Dbm {
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
             writeln!(f, "{:?}|{:?}|{:?}|{:?}", self.p, s, self.f, self.pv).unwrap();
         }
-        foot_placement(&self.p, &s, &mut self.f);
+        foot_placement_on(&self.p, &s, &mut self.f, Some(world));
         if k.trace {
             // per tick: com height over the feet, com ahead of the feet centre (along its velocity), com speed, trunk
             // and pelvis tilt from up (deg), stepping foot, that foot's distance to its target, its speed
@@ -1419,7 +1465,9 @@ impl Dbm {
             let planted = self.f.flags & [0x80, 0x40][i] != 0;
             let knee = &mut ch.eff[KNEE[i]];
             if planted {
-                let f = if self.p.taper { (-(-s.legs[i].knee.actual - 1.5)).fma(1.218_329, 1.0).clamp(0.2, 1.0) } else { 1.0 };
+                let z_knee = knee.zero[0].min(0.0);
+                let actual = s.legs[i].knee.actual - z_knee;
+                let f = if self.p.taper { (-(-actual - 1.5)).fma(1.218_329, 1.0).clamp(0.2, 1.0) } else { 1.0 };
                 (knee.strength, knee.muscle_stiffness) = ((f * k).powi(2), 1.5);
             } else {
                 (knee.strength, knee.muscle_stiffness) = (k * k, 2.0);
@@ -1447,8 +1495,10 @@ pub fn oppose_gravity(b: &Body, attached: Option<(usize, Vec3, f32)>) -> Vec<Vec
     let com = b.doll.com().0 + place;
     let feet: Vec<M34> = down.iter().map(|&f| b.part(f).m).collect();
     let mut g = -up * crate::ragdoll::GRAVITY;
+    let sc = b.build.parts.first().map_or(1.0, |p| if (p.grown - 1.0).abs() < 0.12 { 1.0 } else { p.grown.clamp(0.35, 3.5) });
+    let torque_scale = b.build.parts.first().map_or(1.0, |p| p.heft * p.size.powi(3) * p.grown);
     if let (Some(l), Some(r)) = (feet.first(), feet.last()) {
-        let sp = support_at(com, l, r, 0.05, 0.15, up).1;
+        let sp = support_at(com, l, r, 0.05 * sc, 0.15 * sc, up).1;
         let d = (sp - com).normalize_or_zero();
         g = d * d.vd(g);
     } else {
@@ -1497,7 +1547,7 @@ pub fn oppose_gravity(b: &Body, attached: Option<(usize, Vec3, f32)>) -> Vec<Vec
             (at(i, k) - ahead(k), g * m[k].0)
         };
         let t = lever.vx(force) * if chain(i) { -1.0 } else { 1.0 };
-        let max = e.oppose_gravity * e.strength * SCALE;
+        let max = e.oppose_gravity * e.strength * SCALE * torque_scale;
         let t = if j.three {
             let mut t = clamp_length(t, 0.0, max);
             if ANKLE.contains(&i) {
@@ -1543,7 +1593,8 @@ pub fn foot_yaw(b: &Body, yaw: &mut [f32; 2], dt: f32) -> Vec<Vec3> {
             d += std::f32::consts::TAU;
         }
         let w = b.doll.motion(k).1.vd(up);
-        let t = (d * 60.0 - w * 10.0) * upright / (dt * 60.0);
+        let inertia_scale = b.build.parts.get(k).map_or(1.0, |p| p.heft * p.size.powi(5));
+        let t = (d * 60.0 - w * 10.0) * upright / (dt * 60.0) * inertia_scale;
         out[k] = up * t;
     }
     out
@@ -1560,8 +1611,9 @@ pub fn stabilise(b: &Body, k: f32, dt: f32) -> Vec<Vec3> {
     let mid = (b.doll.centre(feet[0]) + b.doll.centre(feet[1])) * 0.5;
     let fv = (b.doll.motion(feet[0]).0 + b.doll.motion(feet[1]).0) * 0.5;
     let s = ((com - mid).normalize_or_zero().vd(up).max(0.0).powi(4) * k).powi(2);
+    let mass_scale = b.build.parts.first().map_or(1.0, |p| p.heft * p.size.powi(3));
     let f = (com + vel * 0.1 - mid) * s + (vel - fv) * (0.2 * s);
-    let f = horizontal(f, up) * (dt * 60.0);
+    let f = horizontal(f, up) * (dt * 60.0 * mass_scale);
     out[feet[0]] += f * 0.5;
     out[feet[1]] += f * 0.5;
     out[b.ch.joints[HIP[0]].parent] -= f;

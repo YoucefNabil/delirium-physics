@@ -86,6 +86,8 @@ pub struct PartDef {
     pub size: f32,
     pub heft: f32,
     pub grown: f32,
+    // rotation applied to this joint's parent frame by `Build::turn_limit`, forwarded into `nmrs::joints` too
+    pub limit_turn: Quat,
     // test bodies only: this joint's limit with its own frames (e.g. another game's ragdoll), used in place of the
     // character's limits; the muscles keep the character's joint frame
     pub body_limit: Option<Limit>,
@@ -125,7 +127,7 @@ impl Build {
                 None if w[22] == "c" => Limit::Cone { swing: f(23), twist: f(24) },
                 None => Limit::Hinge { axis: v(23), lo: f(26), hi: f(27), twist: f(28) },
             };
-            parts.push(PartDef { size: 1.0, heft: 1.0, grown: 1.0, body_limit: None, bone: parts.len(), parent: w[1].parse::<i32>().ok().filter(|&j| j >= 0).map(|j| j as usize), mass: f(2), radius: f(3), half: f(4),
+            parts.push(PartDef { size: 1.0, heft: 1.0, grown: 1.0, limit_turn: Quat::IDENTITY, body_limit: None, bone: parts.len(), parent: w[1].parse::<i32>().ok().filter(|&j| j >= 0).map(|j| j as usize), mass: f(2), radius: f(3), half: f(4),
                                  offset: Transform::from_translation(v(5)).with_rotation(q(8)), rest: q(12), anchor_parent: v(16), anchor: v(19),
                                  limit, lower: w[29] == "1", reach: w[30] == "1", name: w[0].to_string(),
                                  bind: w.iter().position(|&t| t == "B").map_or(q(34), |k| q(k + 1)), boxed: (w.get(38) == Some(&"b")).then(|| v(39)),
@@ -276,6 +278,7 @@ impl Build {
         }
         // rest is the parent in the child (rel^-1); Cone, Hinge and Locked limits are built from it
         p.rest = (p.rest * d.inverse()).normalize();
+        p.limit_turn = (d * p.limit_turn).normalize();
         true
     }
 
@@ -320,7 +323,7 @@ impl Build {
             let limit = parent.map_or(Limit::Locked, |q| Limit::from_bone(bone.flags, bone.rot_min, bone.rot_max,
                 frames[q].rotation.inverse() * bind[p.bone].rotation, f.rotation.inverse() * bind[p.bone].rotation));
             let (radius, half) = if p.kind == 3 { (p.extent.iter().copied().fold(f32::MAX, f32::min), 0.0) } else { (p.radius, p.half) };
-            PartDef { size: 1.0, heft: 1.0, grown: 1.0, body_limit: None, bone: p.bone, parent, mass: p.mass, radius, half,
+            PartDef { size: 1.0, heft: 1.0, grown: 1.0, limit_turn: Quat::IDENTITY, body_limit: None, bone: p.bone, parent, mass: p.mass, radius, half,
                       offset: Transform::from_matrix(bind[p.bone].to_matrix().inverse() * f.to_matrix()),
                       rest, anchor_parent, anchor: f.rotation.inverse() * (joint - f.translation), limit,
                       lower: i == pelvis || ["Thigh", "Calf", "Foot"].iter().any(|l| name.ends_with(l)),
@@ -381,6 +384,9 @@ pub struct Rigid {
     pub gain: [f32; 2],
     pub soft: [crate::nmrs::SoftLimit; 3],
 }
+
+/// Obstacle id reserved for solid static walls (`nm_world_set_walls`): blocks bodies from either side without triggering obstacle/car hit events.
+pub const WALL_ID: i32 = i32::MIN;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Obstacle {
@@ -920,6 +926,16 @@ fn twist_limit(st: &crate::rigid::Swing, twist: f32) -> Option<f32> {
 pub const SUBSTEPS: usize = 2;
 const GHOST: f32 = 0.2;
 
+static CARRY_PUSHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_carry_pushes(on: bool) {
+    CARRY_PUSHES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn carry_pushes() -> bool {
+    CARRY_PUSHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Ragdoll {
     pub nm: usize,
     bodies: Vec<Body>,
@@ -933,6 +949,8 @@ pub struct Ragdoll {
     pub touch: Vec<u8>,
     pub contact_off: u32,
     pub hit: Vec<Option<(Vec3, Vec3, i32)>>,
+    host_touch: Vec<u8>,
+    host_touch_set: bool,
     pub contact: crate::bump::ContactRecord<i32>,
     pub ob_hits: Vec<(i32, Vec3, Vec3)>,
     held: Vec<Vec<Held>>,
@@ -1038,14 +1056,23 @@ impl Ragdoll {
             at += 1;
             order.extend((0..n).filter(|&c| build.parts[c].parent == Some(k)));
         }
-        Ragdoll { nm: build.nm, pins: vec![None; n], cons: vec![(None, None); n], grips: vec![], snapped: vec![], gone: 0, grip_rows: vec![], touch: vec![0; n], contact_off: 0, hit: vec![None; n], contact: crate::bump::ContactRecord::new(), ob_hits: vec![], held: vec![vec![]; n], stage_vel: vec![], stage_lt: vec![], stage_lim: vec![], stiff: vec![], bodies, order, mode: 1, still: [SLEEP_STOP - 2, SLEEP_SLEEP - 2],
+        Ragdoll { nm: build.nm, pins: vec![None; n], cons: vec![(None, None); n], grips: vec![], snapped: vec![], gone: 0, grip_rows: vec![], touch: vec![0; n], contact_off: 0, hit: vec![None; n], host_touch: vec![0; n], host_touch_set: false, contact: crate::bump::ContactRecord::new(), ob_hits: vec![], held: vec![vec![]; n], stage_vel: vec![], stage_lt: vec![], stage_lim: vec![], stiff: vec![], bodies, order, mode: 1, still: [SLEEP_STOP - 2, SLEEP_SLEEP - 2],
                   sleep_tol: [SLEEP_V2, SLEEP_W2, SLEEP_MEAN2], asleep: false, age: 0.0, fresh: false, pending: vec![], pairs: vec![], seen: vec![], coll: vec![], held_pairs: vec![], held_car: vec![], prep_twist: vec![], rigid: None, inertia: None, inst: None, out: vec![(Vec3::ZERO, Vec3::ZERO); n], joint_torque: vec![Vec3::ZERO; n], joint_accel: vec![Vec3::ZERO; n], ext_torque: vec![Vec3::ZERO; n], armature: vec![0.0; n], o, bound_off: Vec3::ZERO,
                   rejuv: 0, mwc: (1, 0) }
     }
 
     pub fn set_body(&mut self, k: usize, x: Vec3, q: Quat, v: Vec3, w: Vec3) {
+        let new_x = x - self.o;
+        if carry_pushes() {
+            let dx = new_x - self.bodies[k].x;
+            if dx != Vec3::ZERO {
+                for p in self.pending.iter_mut().filter(|p| p.0 == k) {
+                    p.1 += dx;
+                }
+            }
+        }
         let b = &mut self.bodies[k];
-        (b.x, b.v, b.w) = (x - self.o, v, w);
+        (b.x, b.v, b.w) = (new_x, v, w);
         b.set_q(q.normalize());
         self.wake();
     }
@@ -1415,7 +1442,8 @@ impl Ragdoll {
             let (jc, kind) = j.limit();
             let (pl, cl) = (b[j.parent].link(), b[k].link());
             let speed = |a: Vec3| sdot(cl.w, a, b"yzx") - sdot(pl.w, a, b"yzx");
-            let mut past: Vec<(Vec3, f32)> = vec![];
+            let mut past = [(Vec3::ZERO, 0.0f32); 3];
+            let mut plen = 0usize;
             match kind {
                 Kind::Hinge { lo, hi } => {
                     let (lo, hi) = hinge_limits(lo, hi);
@@ -1447,7 +1475,9 @@ impl Ragdoll {
                         let (over, ls) = (st.theta - lim, speed(st.s));
                         let f = (if ls >= 0.0 { 0.0 } else { ls }).fma(h, over);
                         if f > 0.0 || ls > 0.0 {
-                            past.extend([(st.s, -(LIMIT_GAIN * f)), (st.across, -speed(st.across))]);
+                            past[plen] = (st.s, -(LIMIT_GAIN * f));
+                            past[plen + 1] = (st.across, -speed(st.across));
+                            plen += 2;
                         }
                     }
                     if let Some(lim) = twist_limit(&st, twist) {
@@ -1457,28 +1487,39 @@ impl Ragdoll {
                         }
                         let f = (if ts >= 0.0 { 0.0 } else { ts }).fma(h, if over >= 0.0 { over } else { 0.0 });
                         if f > 0.0 || ts >= 0.0 {
-                            past.push((axis, (if st.k != 0.0 { 1.0 / st.k } else { 1e8 }) * -(LIMIT_GAIN * f)));
+                            past[plen] = (axis, (if st.k != 0.0 { 1.0 / st.k } else { 1e8 }) * -(LIMIT_GAIN * f));
+                            plen += 1;
                         }
                     }
                 }
             }
-            let resp: Vec<DVec3> = past.iter().map(|&(u, _)| answer(artic, k, u.as_dvec3())).collect();
+            if plen == 0 {
+                continue;
+            }
+            let mut resp = [DVec3::ZERO; 3];
+            let mut w = [0.0f64; 3];
+            for idx in 0..plen {
+                resp[idx] = answer(artic, k, past[idx].0.as_dvec3());
+                w[idx] = past[idx].1 as f64;
+            }
             let m = |i: usize, c: usize| past[i].0.as_dvec3().dot(resp[c]);
-            let w: Vec<f64> = past.iter().map(|&(_, w)| w as f64).collect();
             let rec = |d: f64| if d != 0.0 { 1.0 / d } else { 1e8 };
-            let x: Vec<f64> = match past.len() {
-                1 => vec![w[0] * rec(m(0, 0))],
+            let x = match plen {
+                1 => [w[0] * rec(m(0, 0)), 0.0, 0.0],
                 2 => {
                     let r = rec(m(1, 1) * m(0, 0) - m(0, 1) * m(1, 0));
-                    vec![(m(1, 1) * w[0] - m(0, 1) * w[1]) * r, (w[1] * m(0, 0) - m(1, 0) * w[0]) * r]
+                    [(m(1, 1) * w[0] - m(0, 1) * w[1]) * r, (w[1] * m(0, 0) - m(1, 0) * w[0]) * r, 0.0]
                 }
                 3 => {
                     let mm = DMat3::from_cols(DVec3::new(m(0, 0), m(1, 0), m(2, 0)), DVec3::new(m(0, 1), m(1, 1), m(2, 1)), DVec3::new(m(0, 2), m(1, 2), m(2, 2)));
-                    (mm.inverse() * DVec3::new(w[0], w[1], w[2])).to_array().to_vec()
+                    (mm.inverse() * DVec3::new(w[0], w[1], w[2])).to_array()
                 }
                 _ => continue,
             };
-            let t: DVec3 = past.iter().zip(&x).map(|(&(u, _), &x)| u.as_dvec3() * x).sum();
+            let mut t = DVec3::ZERO;
+            for idx in 0..plen {
+                t += past[idx].0.as_dvec3() * x[idx];
+            }
             if t != DVec3::ZERO {
                 pair(joints, k, t, lt);
             }
@@ -1500,15 +1541,16 @@ impl Ragdoll {
             let Some(j) = *j else { continue };
             let (jc, kind) = j.limit();
             let (pl, cl) = (b[j.parent].link(), b[k].link());
-            let mut dofs: Vec<(Vec3, f32, f32)> = vec![];
+            let mut dofs = [(Vec3::ZERO, 0.0f32, 0.0f32); 3];
+            let mut dlen = 0usize;
             match kind {
                 Kind::Hinge { lo, hi } => {
                     let (lo, hi) = hinge_limits(lo, hi);
                     let (a, n) = (crate::rigid::hinge(&jc, &pl, &cl), crate::rigid::hinge_axis(&jc, &cl));
                     let side = if !(a - hi < 0.0) { 1 } else if a - lo <= 0.0 { -1 } else if touched[k] { if hi - a < a - lo { 1 } else { -1 } } else { 0 };
                     match side {
-                        1 => dofs.push((n, a - hi, 1.0)),
-                        -1 => dofs.push((-n, lo - a, 1.0)),
+                        1 => { dofs[0] = (n, a - hi, 1.0); dlen = 1; }
+                        -1 => { dofs[0] = (-n, lo - a, 1.0); dlen = 1; }
                         _ => {}
                     }
                 }
@@ -1516,16 +1558,18 @@ impl Ragdoll {
                     let st = crate::rigid::swing3(&jc, &pl, &cl);
                     self.prep_twist[k] = Some(st.twist);
                     if let Some(lim) = lean_limit(&st, lean) {
-                        dofs.push((st.s, st.theta - lim, 1.0));
+                        dofs[dlen] = (st.s, st.theta - lim, 1.0);
                         let w = sdot(cl.w, st.across, b"zyx") - sdot(pl.w, st.across, b"zyx");
-                        dofs.push((if w < 0.0 { -st.across } else { st.across }, 0.0, 1.0));
+                        dofs[dlen + 1] = (if w < 0.0 { -st.across } else { st.across }, 0.0, 1.0);
+                        dlen += 2;
                     }
                     if let Some(lim) = twist_limit(&st, twist) {
-                        dofs.push(if lim > 0.0 { (st.bis, st.twist - lim, st.k) } else { (-st.bis, -st.twist + lim, st.k) });
+                        dofs[dlen] = if lim > 0.0 { (st.bis, st.twist - lim, st.k) } else { (-st.bis, -st.twist + lim, st.k) };
+                        dlen += 1;
                     }
                 }
             }
-            for (u, o, c) in dofs {
+            for &(u, o, c) in &dofs[..dlen] {
                 let mut jr = vec![0.0; n];
                 for i in 0..3 {
                     jr[6 * k + 3 + i] = -u[i] as f64;
@@ -1618,6 +1662,8 @@ impl Ragdoll {
                 (a.min(b) - pad, a.max(b) + pad, a, b, or, ov, doll)
             }).collect()
         };
+        let surfaces = SURFACES.read().ok();
+        let surface_row = |m: u8| surfaces.as_ref().and_then(|s| s.get(m as usize).copied()).unwrap_or([1.0, ELASTICITY]);
         for (i, p) in build.parts.iter().enumerate().filter(|&(i, _)| pose[i].is_none() && !self.fresh) {
             let (b, tm) = (&self.bodies[i], turns[i]);
             let x = b.x - self.bound_off;
@@ -1735,7 +1781,7 @@ impl Ragdoll {
             *held = groups.into_iter().flat_map(|g| g.1).collect();
             for (k, r) in held.iter().enumerate() {
                 let at = x + tm * r.local;
-                let row = SURFACES.read().ok().and_then(|s| s.get(r.m as usize).copied()).unwrap_or([1.0, ELASTICITY]);
+                let row = surface_row(r.m);
                 self.touch[i] |= 0x20;
                 add(at + o, r.n, -r.gap, -1);
                 hits.push((i, at, r.n, r.gap, (part_friction(p) * row[0]).max(0.0), Vec3::ZERO, (PART_ELASTICITY * row[1]).min(1.0), Some((i, k))));
@@ -1774,14 +1820,32 @@ impl Ragdoll {
             }
             for ob in obstacles.iter().filter(|ob| ob.parts.is_empty()) {
                 let car = gjk::Shape::Box(ob.half, 0.0);
-                let Some(q) = gjk::closest(&shape, tm, x, &car, Mat3::from_quat(ob.rot), ob.centre - o, Vec3::Z, f32::MAX.sqrt(), Some(gjk::Pen::Sphere)) else { continue };
-                if q.dist >= MARGIN {
-                    continue;
-                }
+                let ob_rot = Mat3::from_quat(ob.rot);
+                let ob_pos = ob.centre - o;
+                let query = |at: Vec3| gjk::closest(&shape, tm, at, &car, ob_rot, ob_pos, Vec3::Z, f32::MAX.sqrt(), Some(gjk::Pen::Sphere));
+                let q = if fast {
+                    match Self::advance(|t| query(last + (x - last) * t), last - x) {
+                        Some((_, q)) => q,
+                        None => match query(x) {
+                            Some(q) if q.dist < MARGIN => q,
+                            _ => continue,
+                        },
+                    }
+                } else {
+                    match query(x) {
+                        Some(q) if q.dist < MARGIN => q,
+                        _ => continue,
+                    }
+                };
                 self.touch[i] |= 0x20;
-                add(q.a + o, q.n, -q.dist, ob.id);
-                hit_ob.push((hits.len(), ob.id, q.a + o, q.n));
-                hits.push((i, q.a, q.n, q.dist, part_friction(p) * CAR_FRICTION, ob.vel_at(q.b + o), PART_ELASTICITY * ELASTICITY, None));
+                let is_wall = ob.id == WALL_ID;
+                let inst = if is_wall { -1 } else { ob.id };
+                add(q.a + o, q.n, -q.dist, inst);
+                if !is_wall {
+                    hit_ob.push((hits.len(), ob.id, q.a + o, q.n));
+                }
+                let fric = if is_wall { 1.0 } else { CAR_FRICTION };
+                hits.push((i, q.a, q.n, q.dist, part_friction(p) * fric, ob.vel_at(q.b + o), PART_ELASTICITY * ELASTICITY, None));
             }
             if acc.2 > 0.0 {
                 self.hit[i] = Some((acc.0 / acc.2, (acc.1 / acc.2).normalize_or_zero(), acc.3));
@@ -1820,7 +1884,14 @@ impl Ragdoll {
                 let (at_a, at_c) = ends(r);
                 let (n, over) = (r.n, r.gap + ALLOW);
                 let pair = |dir: Vec3| -> Vec<f64> {
-                    lrow(a, d(at_a), d(dir), DVec3::ZERO).iter().zip(lrow(c, d(at_c), d(dir), DVec3::ZERO)).map(|(x, y)| x - y).collect()
+                    let mut r = vec![0.0; 6 * n_links];
+                    let dn = d(dir);
+                    r[6 * a..6 * a + 6].copy_from_slice(&v6(dn, (d(at_a) - xr).cross(dn)));
+                    let vc = v6(dn, (d(at_c) - xr).cross(dn));
+                    for idx in 0..6 {
+                        r[6 * c + idx] -= vc[idx];
+                    }
+                    r
                 };
                 let e = (PART_ELASTICITY * PART_ELASTICITY) as f64;
                 let j = frame(n).map(pair);
@@ -2035,19 +2106,177 @@ impl Ragdoll {
         self.rejuv = (x as u32 & 0x7FFF_FFFF) % 16;
     }
 
-    pub fn step(&mut self, build: &Build, world: &Collision, dt: f32, drive: Drive, obstacles: &[Obstacle], others: &[Capsule]) {
-        let Some(st) = self.begin(build, world, dt, &drive, obstacles, others) else { return };
-        self.finish(st, drive.lift);
+    /// Sets per-part ground/surface contact flags provided by a FOLLOW host (non-zero = touching surface).
+    pub fn set_host_contacts(&mut self, flags: &[u8]) {
+        self.host_touch.resize(self.bodies.len(), 0);
+        self.host_touch.fill(0);
+        for (dst, &src) in self.host_touch.iter_mut().zip(flags) {
+            *dst = if src != 0 { 0x20 } else { 0 };
+        }
+        self.host_touch_set = true;
     }
 
-    fn finish(&mut self, mut st: Stage, lift: f32) {
-        impulses(&mut st.rows, &mut st.blocks, &mut st.qd0.clone());
+    /// Lightweight contact touch probe for FOLLOW mode: updates `touch` and `hit` without building PGS manifolds/rows.
+    pub fn probe_follow_contacts(&mut self, build: &Build, world: &Collision, obstacles: &[Obstacle]) {
+        for t in &mut self.touch {
+            *t = (*t & !0x24) | ((*t >> 3) & 0x04);
+        }
+        self.hit.iter_mut().for_each(|h| *h = None);
+        self.fresh = false;
+        if self.host_touch_set {
+            for (t, &ht) in self.touch.iter_mut().zip(&self.host_touch) {
+                *t |= ht;
+            }
+            self.host_touch_set = false;
+            return;
+        }
+        let (o, turns) = (self.o, self.turns());
+        for (i, p) in build.parts.iter().enumerate() {
+            if self.gone >> i & 1 != 0 {
+                continue;
+            }
+            let (b, tm) = (&self.bodies[i], turns[i]);
+            let x = b.x - self.bound_off;
+            let shape = match p.boxed {
+                Some(e) => gjk::Shape::Box(e - Vec3::splat(BOX_MARGIN), BOX_MARGIN),
+                None => gjk::Shape::Capsule(p.half, p.radius),
+            };
+            let bh = bound_half(p);
+            let reach = Vec3::splat(bh.length() + 0.05);
+            let mut best: Option<(f32, Vec3, Vec3, i32)> = None;
+            let sh = bh + Vec3::splat(WORLD_MARGIN);
+            let sc = x + o;
+            let frame = crate::bvh::Frame { rows: [tm.x_axis, tm.y_axis, tm.z_axis], t: sc };
+            for (t, _m, dirs, _mask, _inst, _poly) in world.tris_in_part(sc - reach, sc + reach, &frame, &frame, -bh, bh) {
+                if !box_meets_tri(sc, tm, sh, t) {
+                    continue;
+                }
+                let (tri, back) = (gjk::Shape::Tri(t.map(|v| v - t[0]), WORLD_MARGIN), t[0] - o);
+                if let Some(q) = gjk::closest(&shape, tm, x + o - t[0], &tri, Mat3::IDENTITY, Vec3::ZERO, Vec3::X, f32::INFINITY, Some(gjk::Pen::Tri(dirs))) {
+                    if q.dist < MARGIN {
+                        self.touch[i] |= 0x20;
+                        let depth = -q.dist;
+                        if best.is_none_or(|b| depth > b.0) {
+                            best = Some((depth, q.a + back + o, q.n, -1));
+                        }
+                    }
+                }
+            }
+            for ob in obstacles.iter().filter(|ob| ob.parts.is_empty()) {
+                let car = gjk::Shape::Box(ob.half, 0.0);
+                if let Some(q) = gjk::closest(&shape, tm, x, &car, Mat3::from_quat(ob.rot), ob.centre - o, Vec3::Z, f32::MAX.sqrt(), Some(gjk::Pen::Sphere)) {
+                    if q.dist < MARGIN {
+                        self.touch[i] |= 0x20;
+                        let depth = -q.dist;
+                        if best.is_none_or(|b| depth > b.0) {
+                            best = Some((depth, q.a + o, q.n, ob.id));
+                        }
+                    }
+                }
+            }
+            if let Some((_, at, n, inst)) = best {
+                self.hit[i] = Some((at, n, inst));
+            }
+        }
+    }
+
+    /// Fast FOLLOW-mode physics drive computation: builds one Artic, solves muscles + soft limits + pending impulses/grips,
+    /// and skips internal integration, PGS contacts, joint-limit rows, and rejoin (which a FOLLOW host owns).
+    pub fn step_follow_fast(&mut self, build: &Build, dt: f32, drive: Drive) {
+        self.snapped.clear();
+        self.rigid = None;
+        self.contact_off |= self.gone;
+        if self.gone != 0 {
+            let g = self.gone;
+            self.grips.retain(|x| g >> x.0 & 1 == 0);
+            for (k, (p, c)) in self.pins.iter_mut().zip(&mut self.cons).enumerate().filter(|(k, _)| g >> k & 1 != 0) {
+                let _ = k;
+                (*p, *c) = (None, (None, None));
+            }
+        }
+        let d = self.bodies[0].x;
+        if d.length_squared() > 100.0 * 100.0 {
+            self.o += d;
+            self.bodies.iter_mut().for_each(|b| b.x -= d);
+            self.pins.iter_mut().flatten().for_each(|p| p.translation -= d);
+            self.pending.iter_mut().for_each(|p| p.1 -= d);
+        }
+        self.age += dt;
+        let h = dt.max(1e-4);
+        let joints: Vec<Option<Joint>> = build.parts.iter().enumerate().map(|(i, p)| p.parent.map(|j| {
+            let j = Joint::new(p, j, drive.rigid.get(i));
+            Joint { jc: self.jconst(build, i, &j, drive.rigid.get(i)), lim: self.body_limit(build, i), ..j }
+        })).collect();
+        let was: Vec<Option<Joint>> = joints.iter().zip(&self.stiff).map(|(j, &stiff)| j.map(|j| Joint { stiff, ..j })).collect();
+        let artic = self.artic(if was.len() == joints.len() { &was } else { &joints });
+        self.stiff = joints.iter().map(|j| j.map_or(0.0, |j| j.stiff)).collect();
+        self.armature = artic.arm.clone();
+        let fall = Vec3::Z * -GRAVITY * (1.0 - drive.lift) + drive.accel;
+        let mut lt: Vec<V6> = self.bodies.iter().enumerate().map(|(k, b)| {
+            let gone = self.gone >> k & 1 != 0;
+            let f = if gone { Vec3::ZERO } else { drive.force.get(k).copied().unwrap_or(Vec3::ZERO) };
+            let t = if gone { Vec3::ZERO } else { drive.torque.get(k).copied().unwrap_or(Vec3::ZERO) };
+            v6((fall * b.m + f).as_dvec3(), t.as_dvec3())
+        }).collect();
+        let mut jt = vec![Vec3::ZERO; self.bodies.len()];
+        self.muscles(&artic, &joints, &drive, h, &mut lt, &mut jt);
+        self.soft_limits(&artic, &joints, &drive, &mut lt, &mut jt);
+        for (k, b) in self.bodies.iter().enumerate() {
+            let gone = self.gone >> k & 1 != 0;
+            let f = (fall + Vec3::Z * GRAVITY) * b.m + if gone { Vec3::ZERO } else { drive.force.get(k).copied().unwrap_or(Vec3::ZERO) };
+            let ext = if gone { Vec3::ZERO } else { drive.torque.get(k).copied().unwrap_or(Vec3::ZERO) };
+            self.ext_torque[k] = ext;
+            self.out[k] = (f, ext + jt[k]);
+        }
+        // Match begin(): FOLLOW host owns impact/knock impulses via its own body velocities (a.kicks);
+        // injecting raw pending impulses * (1/h) into out/ext_torque over-drives light host limbs (hands/forearms).
+        self.pending.clear();
+        // Export active grip tethers as spring forces so grab/armHang pull host bodies too.
+        let inv_h = 1.0 / h;
+        let o = self.o;
+        for &(k, local, to, len, strength) in &self.grips {
+            if k < self.bodies.len() && self.gone >> k & 1 == 0 {
+                let b = &self.bodies[k];
+                let at = b.x + b.q * local;
+                let gap = (to - o) - at;
+                let dist = gap.length();
+                if dist > len && dist > 1e-6 {
+                    let dir = gap / dist;
+                    let mut mag = b.m * ((dist - len) * inv_h * inv_h - b.v.dot(dir) * inv_h).max(0.0);
+                    if strength >= 0.0 && mag * h > strength {
+                        self.snapped.push(k);
+                        mag = strength * inv_h;
+                    }
+                    let f = dir * mag;
+                    let t = (at - b.x).cross(f);
+                    self.out[k].0 += f;
+                    self.ext_torque[k] += t;
+                    self.out[k].1 += t;
+                }
+            }
+        }
+        self.joint_torque = jt.clone();
+        self.joint_accel = (0..jt.len()).map(|k| if joints[k].is_some() && jt[k] != Vec3::ZERO { answer(&artic, k, jt[k].as_dvec3()).as_vec3() } else { Vec3::ZERO }).collect();
+        for (k, j) in joints.iter().enumerate() {
+            if let Some(j) = j {
+                self.out[j.parent].1 -= jt[k];
+            }
+        }
+    }
+
+    pub fn step(&mut self, build: &Build, world: &Collision, dt: f32, drive: Drive, obstacles: &[Obstacle], others: &[Capsule]) {
+        let Some(st) = self.begin(build, world, dt, &drive, obstacles, others) else { return };
+        self.finish(build, world, obstacles, st, drive.lift);
+    }
+
+    fn finish(&mut self, build: &Build, world: &Collision, obstacles: &[Obstacle], mut st: Stage, lift: f32) {
+        impulses(&mut st.rows, &mut st.blocks, &mut st.qd0);
         if !self.middle(&mut st) {
             return;
         }
         let mut qp = vec![0.0; st.qd0.len()];
         impulses(&mut st.push, &mut st.push_blocks, &mut qp);
-        self.end(st, &qp, lift);
+        self.end(build, world, obstacles, st, &qp, lift);
     }
 
     fn begin(&mut self, build: &Build, world: &Collision, dt: f32, drive: &Drive, obstacles: &[Obstacle], others: &[Capsule]) -> Option<Stage> {
@@ -2211,7 +2440,7 @@ impl Ragdoll {
         true
     }
 
-    fn end(&mut self, mut st: Stage, qp: &[f64], lift: f32) {
+    fn end(&mut self, build: &Build, world: &Collision, obstacles: &[Obstacle], mut st: Stage, qp: &[f64], lift: f32) {
         for (p, b) in st.push_blocks.iter().zip(&st.blocks) {
             match b.held {
                 Some(r) => self.rec_mut(r).pimp = p.lambda.as_vec3(),
@@ -2228,6 +2457,47 @@ impl Ragdoll {
         root.v = (root.v + Vec3::new(p.z * w.y, p.x * w.z, p.y * w.x)) - Vec3::new(p.y * w.z, p.z * w.x, p.x * w.y);
         self.rejoin(&st.joints, &st.pose);
         self.recentre(&mut st.pose);
+        // Post-step thin-wall anti-tunneling: if a fast part's centre crossed a front-facing triangle or solid WALL_ID box,
+        // pull it back onto the near side and kill inward normal velocity.
+        let mut clamped = false;
+        let o = self.o;
+        let has_walls = obstacles.iter().any(|ob| ob.id == WALL_ID && ob.parts.is_empty());
+        for (k, b) in self.bodies.iter_mut().enumerate() {
+            if st.pose[k].is_some() || self.gone >> k & 1 != 0 {
+                continue;
+            }
+            let prev = st.start[k].0 + st.o0;
+            let now = b.x + o;
+            if (now - prev).length_squared() > 0.0025 {
+                let mut hit: Option<(f32, Vec3, Vec3)> = world.segment(prev, now).map(|(pt, n)| {
+                    let t = (pt - prev).length_squared();
+                    (t, pt, n)
+                });
+                if has_walls {
+                    for ob in obstacles.iter().filter(|ob| ob.id == WALL_ID && ob.parts.is_empty()) {
+                        if let Some((pt, n)) = segment_obb(prev, now, ob.centre, ob.rot, ob.half) {
+                            let t = (pt - prev).length_squared();
+                            if hit.is_none_or(|h| t < h.0) {
+                                hit = Some((t, pt, n));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, hit_pt, n)) = hit {
+                    let margin = build.parts[k].radius.clamp(0.02, 0.08) + WORLD_MARGIN;
+                    b.x = (hit_pt - o) + n * margin;
+                    let vn = b.v.dot(n);
+                    if vn < 0.0 {
+                        b.v -= n * vn;
+                    }
+                    self.touch[k] |= 0x20;
+                    clamped = true;
+                }
+            }
+        }
+        if clamped {
+            self.rejoin(&st.joints, &st.pose);
+        }
         if self.bodies.iter().any(|b| !(b.x.is_finite() && b.r.iter().all(|r| r.is_finite()) && b.v.is_finite() && b.w.is_finite())) {
             let back = st.o0 - self.o;
             for (b, &(x, q)) in self.bodies.iter_mut().zip(&st.start) {
@@ -2297,7 +2567,7 @@ impl Ragdoll {
         let mut st: Vec<Option<Stage>> = (0..n).map(|_| None).collect();
         Self::group_wake(ms);
         par_each(&mut ms.iter_mut().zip(st.iter_mut()).collect::<Vec<_>>(), |(m, s)| **s = m.doll.begin(m.build, world, dt, &m.drive, m.obstacles, m.others));
-        Self::group_solve(ms, st, group);
+        Self::group_solve(ms, world, st, group);
     }
 
     fn group_boxes(ms: &[Member]) -> Vec<(Vec3, Vec3)> {
@@ -2325,7 +2595,7 @@ impl Ragdoll {
         }
     }
 
-    fn group_solve(ms: &mut [Member], mut st: Vec<Option<Stage>>, group: &mut Group) {
+    fn group_solve(ms: &mut [Member], world: &Collision, mut st: Vec<Option<Stage>>, group: &mut Group) {
         let n = ms.len();
         let boxes = Self::group_boxes(ms);
         let meet = |i: usize, k: usize| boxes[i].0.cmple(boxes[k].1).all() && boxes[k].0.cmple(boxes[i].1).all();
@@ -2397,9 +2667,8 @@ impl Ragdoll {
         group.held = held;
         let tops: Vec<usize> = (0..n).map(|i| root(&mut joined, i)).collect();
         let alone: Vec<bool> = (0..n).map(|i| st[i].is_some() && (0..n).filter(|&k| st[k].is_some() && tops[k] == tops[i]).count() == 1).collect();
-        for (m, s) in ms.iter_mut().zip(st.iter_mut()).zip(&alone).filter(|x| *x.1).map(|x| x.0) {
-            m.doll.finish(s.take().unwrap(), m.drive.lift);
-        }
+        let mut alone_work: Vec<_> = ms.iter_mut().zip(st.iter_mut()).zip(&alone).filter(|x| *x.1).map(|x| x.0).collect();
+        par_each(&mut alone_work, |(m, s)| m.doll.finish(m.build, world, m.obstacles, s.take().unwrap(), m.drive.lift));
         for top in 0..n {
             let mut is: Vec<usize> = (0..n).filter(|&i| st[i].is_some() && tops[i] == top).collect();
             if is.is_empty() {
@@ -2504,11 +2773,48 @@ impl Ragdoll {
                 let s = st[i].take().unwrap();
                 if go[i] {
                     let len = s.qd0.len();
-                    ms[i].doll.end(s, &qp[off[i]..off[i] + len], ms[i].drive.lift);
+                    ms[i].doll.end(ms[i].build, world, ms[i].obstacles, s, &qp[off[i]..off[i] + len], ms[i].drive.lift);
                 }
             }
         }
     }
+}
+
+fn segment_obb(from: Vec3, to: Vec3, centre: Vec3, rot: Quat, half: Vec3) -> Option<(Vec3, Vec3)> {
+    let inv = rot.inverse();
+    let p0 = inv * (from - centre);
+    let d = inv * (to - from);
+    let (mut tmin, mut tmax) = (0.0f32, 1.0f32);
+    let mut hit_axis = 0usize;
+    let mut hit_sign = 1.0f32;
+    for a in 0..3 {
+        let (o, dir, h) = (p0[a], d[a], half[a]);
+        if dir.abs() < 1e-8 {
+            if o < -h || o > h {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / dir;
+            let (mut t0, mut t1) = ((-h - o) * inv_d, (h - o) * inv_d);
+            let mut sign = -1.0f32;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+                sign = 1.0;
+            }
+            if t0 > tmin {
+                tmin = t0;
+                hit_axis = a;
+                hit_sign = sign;
+            }
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    let mut ln = Vec3::ZERO;
+    ln[hit_axis] = hit_sign;
+    Some((from + (to - from) * tmin, rot * ln))
 }
 
 fn point_row(n_links: usize, xr: DVec3, k: usize, at: DVec3, n: DVec3) -> Vec<f64> {

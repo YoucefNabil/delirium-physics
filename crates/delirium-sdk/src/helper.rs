@@ -10,7 +10,9 @@ use delirium::prelude::*;
 
 pub const OBS: usize = 55;
 pub const ACT: usize = 8;
-pub const HIDDEN: usize = 64;
+pub const HIDDEN1: usize = 16;
+pub const HIDDEN2: usize = 16;
+pub const HIDDEN: usize = HIDDEN1;
 /// how often the network runs; its output holds in between
 pub const PERIOD: f32 = 1.0 / 30.0;
 
@@ -45,11 +47,34 @@ impl Net {
 
     /// the balancer as built: every output 0
     pub fn zero() -> Net {
-        let sizes = [OBS, HIDDEN, HIDDEN, ACT];
+        let sizes = [OBS, HIDDEN1, HIDDEN2, ACT];
         Net { sizes, mean: vec![0.0; OBS], std: vec![1.0; OBS], w: vec![0.0; Net::len(sizes)] }
     }
 
     pub fn forward(&self, w: &[f32], x: &[f32]) -> [f32; ACT] {
+        if self.sizes[1] <= 64 && self.sizes[2] <= 64 {
+            let mut buf_a = [0.0f32; 64];
+            let mut buf_b = [0.0f32; 64];
+            for k in 0..OBS {
+                buf_a[k] = ((x[k] - self.mean[k]) / self.std[k]).clamp(-5.0, 5.0);
+            }
+            let mut o = 0;
+            for l in 0..3 {
+                let (n, m) = (self.sizes[l], self.sizes[l + 1]);
+                let (wl, b) = (&w[o..o + n * m], &w[o + n * m..o + n * m + m]);
+                let (src, dst) = if l % 2 == 0 { (&buf_a[..n], &mut buf_b[..m]) } else { (&buf_b[..n], &mut buf_a[..m]) };
+                for j in 0..m {
+                    let row = &wl[j * n..j * n + n];
+                    let mut sum = b[j];
+                    for i in 0..n {
+                        sum += row[i] * src[i];
+                    }
+                    dst[j] = sum.tanh();
+                }
+                o += n * m + m;
+            }
+            return std::array::from_fn(|k| buf_b[k]);
+        }
         let mut a: Vec<f32> = x.iter().zip(&self.mean).zip(&self.std).map(|((x, m), s)| ((x - m) / s).clamp(-5.0, 5.0)).collect();
         let mut o = 0;
         for l in 0..3 {
@@ -120,39 +145,56 @@ fn heading(fr: &[Transform]) -> Quat {
 
 pub fn observe(a: &Agent, world: &Collision, st: &State) -> [f32; OBS] {
     let d = &a.doll;
-    let fr: Vec<Transform> = d.frames().collect();
+    let mut fr = [Transform::IDENTITY; 21];
+    for (dst, src) in fr.iter_mut().zip(d.frames()) {
+        *dst = src;
+    }
     let inv = heading(&fr);
     let pelvis = fr[PELVIS].translation;
     let (gd, gn) = world.cast(pelvis, -Vec3::Z, 3.0).unwrap_or((pelvis.z, Vec3::Z));
     let feet = (fr[FOOT[0]].translation + fr[FOOT[1]].translation) * 0.5;
     let (com, comv) = d.com();
-    let mut o = Vec::with_capacity(OBS);
-    o.push(gd);
-    o.extend((inv * gn).to_array());
-    o.extend((inv * (fr[CHEST].translation - pelvis).normalize_or(Vec3::Z)).to_array());
-    o.extend((inv * (fr[HEAD].translation - fr[CHEST].translation).normalize_or(Vec3::Z)).to_array());
-    o.extend((inv * (com - feet)).to_array());
-    o.extend((inv * comv).to_array());
+    let mut x = [0.0f32; OBS];
+    let mut idx = 0usize;
+    let push = |x: &mut [f32; OBS], idx: &mut usize, v: f32| {
+        x[*idx] = if v.is_finite() { v } else { 0.0 };
+        *idx += 1;
+    };
+    let push3 = |x: &mut [f32; OBS], idx: &mut usize, v: Vec3| {
+        push(x, idx, v.x);
+        push(x, idx, v.y);
+        push(x, idx, v.z);
+    };
+    push(&mut x, &mut idx, gd);
+    push3(&mut x, &mut idx, inv * gn);
+    push3(&mut x, &mut idx, inv * (fr[CHEST].translation - pelvis).normalize_or(Vec3::Z));
+    push3(&mut x, &mut idx, inv * (fr[HEAD].translation - fr[CHEST].translation).normalize_or(Vec3::Z));
+    push3(&mut x, &mut idx, inv * (com - feet));
+    push3(&mut x, &mut idx, inv * comv);
     for k in FOOT {
-        o.extend((inv * (fr[k].translation - pelvis)).to_array());
+        push3(&mut x, &mut idx, inv * (fr[k].translation - pelvis));
     }
     for k in FOOT {
-        o.extend((inv * d.motion(k).0 * 0.5).to_array());
+        push3(&mut x, &mut idx, inv * d.motion(k).0 * 0.5);
     }
-    o.extend(FOOT.map(|k| (d.touch.get(k).copied().unwrap_or(0) != 0) as u8 as f32));
+    for k in FOOT {
+        push(&mut x, &mut idx, (d.touch.get(k).copied().unwrap_or(0) != 0) as u8 as f32);
+    }
     let stepping = a.balance_steps().map_or(3, |(_, s)| (s as usize).min(2));
-    o.extend((0..4).map(|k| (k == stepping) as u8 as f32));
+    for k in 0..4 {
+        push(&mut x, &mut idx, (k == stepping) as u8 as f32);
+    }
     for k in [PELVIS, CHEST] {
-        o.extend((inv * d.motion(k).1 * 0.3).to_array());
+        push3(&mut x, &mut idx, inv * d.motion(k).1 * 0.3);
     }
-    o.push((-st.since_hit / 0.4).exp());
-    o.extend((0..HITS).map(|k| (k == st.hit) as u8 as f32));
-    o.extend(st.prev);
-    debug_assert_eq!(o.len(), OBS);
-    let mut x = [0.0; OBS];
-    for (x, v) in x.iter_mut().zip(o) {
-        *x = if v.is_finite() { v } else { 0.0 };
+    push(&mut x, &mut idx, (-st.since_hit / 0.4).exp());
+    for k in 0..HITS {
+        push(&mut x, &mut idx, (k == st.hit) as u8 as f32);
     }
+    for &p in &st.prev {
+        push(&mut x, &mut idx, p);
+    }
+    debug_assert_eq!(idx, OBS);
     x
 }
 
@@ -164,7 +206,7 @@ pub fn assist(act: &[f32; ACT]) -> BalanceAssist {
         step_height: 2f32.powf(a[1]),
         step_clamp: 2f32.powf(0.5 * a[2]),
         spine_stiffness: 2f32.powf(0.5 * a[3]),
-        dbm: Assist { pitch: 0.15 * a[4], upright: 2.0 * a[5].max(0.0), fast: a[6].max(0.0), land: 0.5 + 0.2 * a[7] },
+        dbm: Assist { pitch: 0.15 * a[4], upright: 1.5 * a[5], fast: 0.7 * a[6], land: 0.5 + 0.2 * a[7] },
     }
 }
 
