@@ -11,7 +11,7 @@ pub const GRAVITY: f32 = 9.8;
 const MARGIN: f32 = 0.04;
 const WORLD_MARGIN: f32 = 0.005;
 fn part_friction(p: &PartDef) -> f32 {
-    if p.name.ends_with("Foot") { 1.0 } else if p.name.ends_with("Hand") { 2.25 } else { 0.75 }
+    if p.name.contains("Foot") { 1.0 } else if p.name.contains("Hand") { 2.25 } else { 0.75 }
 }
 const PART_ELASTICITY: f32 = 0.4;
 const ELASTICITY: f32 = 0.1;

@@ -1093,8 +1093,11 @@ impl Crawl {
 impl Extra for Crawl {
     fn tick(&mut self, c: &mut Ctx, dt: f32) {
         let pelvis = c.b.part(0).m.d;
+        let spine = (c.b.part(NECK[1] + 1).m.d - pelvis).normalize_or_zero();
         let front = flat(c.b.part(NECK[1] + 1).m.d - pelvis);
-        let local_floor = [2, 3, 5, 6, 16, 20].iter().map(|&k| c.b.part(k).m.d.z).fold(f32::INFINITY, f32::min) - 0.05;
+        let side_v = (c.b.part(CLAVICLE[0] + 1).m.d - c.b.part(CLAVICLE[1] + 1).m.d).normalize_or_zero();
+        let chest_front = side_v.cross(spine).normalize_or_zero(); // z < 0 = face down, z > 0 = face up
+        let local_floor = [2, 3, 5, 6, 15, 16, 19, 20].iter().map(|&k| c.b.part(k).m.d.z).fold(f32::INFINITY, f32::min) - 0.05;
         if self.t == 0.0 {
             self.out.push("bodyBalance start=false".into());
             self.floor_z = local_floor;
@@ -1104,17 +1107,32 @@ impl Extra for Crawl {
         self.t += dt;
         let w = weight(c);
         c.ch.set_stiffness(self.k.0, self.k.1, "fb", None);
-        for (k, h) in [(0, 0.5), (CHEST, 0.45)] {
+        // Keep the body low, prone, and weighted on forearms/knees: light vertical support clears belly drag
+        // without hovering (real weight still presses hands/knees firmly into floor friction).
+        for (k, h, cap_w) in [(0, 0.29, 0.28), (CHEST, 0.33, 0.36)] {
             let p = c.b.part(k);
             let target_z = self.floor_z + h;
-            c.out.force(k, Vec3::Z * ((target_z - p.m.d.z) * w * 4.0 - p.v.z * w * 0.4).clamp(0.0, w * 0.5));
+            c.out.force(k, Vec3::Z * ((target_z - p.m.d.z) * w * 3.5 - p.v.z * w * 0.45).clamp(0.0, w * cap_w));
+        }
+        // Keep her rolled belly-down (if she landed on a side, roll prone instead of flipping onto her back)
+        if chest_front.z > -0.65 && spine.length_squared() > 0.25 {
+            // Desired chest_front is -Vec3::Z; torque along chest_front x (-Z) projected onto spine rolls chest toward floor
+            let roll_err = chest_front.cross(-Vec3::Z).dot(spine);
+            let spin_along = c.b.part(CHEST).w.dot(spine);
+            let tq = (roll_err * w * 0.16 - spin_along * w * 0.025).clamp(-w * 0.14, w * 0.14);
+            c.out.torque(CHEST, spine * tq);
+            c.out.torque(0, spine * (tq * 0.6));
+        }
+        // Lift head slightly so she looks ahead instead of dragging her face on the ground
+        for &j in &NECK {
+            c.ch.set_relative(j, 0, -0.35);
         }
         if self.t < DOWN {
             for i in 0..2 {
-                c.ch.eff[HIP[i]].desired[0] = 0.65;
-                c.ch.eff[HIP[i]].desired[1] = -0.2;
-                c.ch.eff[KNEE[i]].desired[0] = -1.15;
-                c.ch.set_relative(SHOULDER[i], 0, -0.6);
+                c.ch.eff[HIP[i]].desired[0] = 0.75;
+                c.ch.eff[HIP[i]].desired[1] = -0.25;
+                c.ch.eff[KNEE[i]].desired[0] = -1.35;
+                c.ch.set_relative(SHOULDER[i], 0, -0.5);
             }
             return;
         }
@@ -1142,27 +1160,49 @@ impl Extra for Crawl {
         let d = flat(to);
         let heading = Vec3::new(d.x * r - d.y * s, d.x * s + d.y * r, 0.0);
         let ph = (self.t - DOWN) * self.speed * TAU;
+        let mut pull_drive = 0.0f32;
         for i in 0..2 {
             let a = ph + i as f32 * TAU * 0.5;
             let l = ph + (1 - i) as f32 * TAU * 0.5;
             let arm = crate::nmshot::limb(i);
-            let reach = c.b.part(arm.p[0]).m.d + heading * (0.3 * a.sin()) - Vec3::Z * (0.55 - 0.12 * a.cos().max(0.0));
+            let side_dir = Vec3::new(-heading.y, heading.x, 0.0) * (1.0 - 2.0 * i as f32);
+            // Reach forward lifted off the ground (cos > 0), then plant firmly into the floor and pull backward (cos <= 0)
+            let lift = a.cos().max(0.0);
+            let stance = (-a.cos()).max(0.0);
+            let shoulder = c.b.part(arm.p[0]).m.d;
+            let fwd = 0.16 + 0.28 * a.sin();
+            let target_z = (self.floor_z + 0.01 + 0.14 * lift).min(shoulder.z - 0.08);
+            let reach = Vec3::new(shoulder.x + heading.x * fwd + side_dir.x * 0.10,
+                                  shoulder.y + heading.y * fwd + side_dir.y * 0.10,
+                                  target_z);
+            let arm_k = self.k.0 * (1.0 + 0.30 * stance);
+            c.ch.eff[arm.e[1]].set_stiffness(arm_k, self.k.1, None);
+            c.ch.eff[arm.e[2]].set_stiffness(arm_k, self.k.1, None);
             crate::nmdbm::limb_ik(c.b, c.ch, arm.e[1], arm.e[2], arm.p[0], arm.p[3], reach, 0.0, 0.0, 1.0 - 2.0 * i as f32, 1.0,
                                   Vec3::ZERO, None);
+            // Only assist forward pull while this hand/forearm is actually planted on the ground and pulling back
+            let arm_planted = c.b.doll.collided(&[arm.p[2], arm.p[3]]);
+            if arm_planted && stance > 0.2 {
+                pull_drive += stance * stance;
+            }
             let pull = 0.5 + 0.5 * l.sin();
-            c.ch.eff[HIP[i]].desired[0] = 0.1 + 1.15 * pull;   // extend back to push off (+0.1) .. pull knee forward (+1.25)
+            c.ch.eff[HIP[i]].desired[0] = 0.15 + 1.15 * pull;   // extend back to push off (+0.15) .. pull knee forward (+1.30)
             c.ch.eff[HIP[i]].desired[1] = -0.35 * pull;         // abduct knee outward as it draws up so it clears the floor
-            c.ch.eff[KNEE[i]].desired[0] = -0.3 - 1.65 * pull;  // straighten on push-off (-0.3) .. bend deeply on pull (-1.95)
+            c.ch.eff[KNEE[i]].desired[0] = -0.4 - 1.65 * pull;  // straighten on push-off (-0.4) .. bend deeply on pull (-2.05)
         }
         let turn = front.cross(heading).z.clamp(-1.0, 1.0);
         if self.twister {
             for j in SPINE {
-                c.ch.eff[j].desired[2] = turn * 0.15;
+                c.ch.eff[j].desired[2] = turn * 0.18;
             }
         }
-        c.out.torque(0, Vec3::Z * (turn * w * 0.15));
-        c.out.force(0, heading * (w * 0.08));
-        c.out.force(CHEST, heading * (w * 0.04));
+        // Contact-coupled surge: no constant towing string; forward motion and turn happen only when planted hands pull
+        let drive = pull_drive.min(1.0);
+        if drive > 0.0 && chest_front.z < 0.1 {
+            c.out.torque(0, Vec3::Z * (turn * w * 0.12 * drive));
+            c.out.force(CHEST, heading * (w * 0.24 * drive));
+            c.out.force(0, heading * (w * 0.12 * drive));
+        }
     }
 
     fn lines(&mut self) -> Vec<String> {
@@ -1175,8 +1215,8 @@ impl Extra for Crawl {
 }
 
 
-/// Dying on her feet, the knees go: she sinks onto them (her pelvis held up by a lift as the crawl's, over her knees, her
-/// back over her pelvis), stays there hanging forward for holdTime, then topples (fallDirection) as the strength goes.
+/// Dying on her feet, the knees go: she drops under gravity onto her shins/knees, stays rooted on them with real weight
+/// (balanced upright via pure rotational torque — zero horizontal force so knees never skate), then topples as strength goes.
 pub struct Kneel {
     k: (f32, f32),
     drop: f32,
@@ -1207,18 +1247,19 @@ impl Extra for Kneel {
         let pelvis = c.b.part(0);
         let chest = c.b.part(CHEST);
         let front = flat((c.b.part(CLAVICLE[0] + 1).m.d - c.b.part(CLAVICLE[1] + 1).m.d).cross(Vec3::Z));
+        let local_floor = [2, 3, 5, 6].iter().map(|&k| c.b.part(k).m.d.z).fold(f32::INFINITY, f32::min) - 0.05;
         if self.t == 0.0 {
             self.out.push("bodyBalance start=false".into());
             self.out.push("#say kneel dropping".into());
             self.z0 = pelvis.m.d.z;
-            self.floor_z = c.b.part(3).m.d.z.min(c.b.part(6).m.d.z) - 0.05;
+            self.floor_z = local_floor;
             self.torso = (chest.m.d.z - pelvis.m.d.z).max(0.2);
-            // her knees land where she is going: a little along the way she moves
-            self.anchor = pelvis.m.d + Vec3::new(c.vel.x, c.vel.y, 0.0) * 0.25;
+            self.anchor = pelvis.m.d;
+        } else if local_floor.is_finite() && local_floor < self.floor_z {
+            self.floor_z = local_floor;
         }
         self.t += dt;
         let w = weight(c);
-        let flat3 = |v: Vec3| Vec3::new(v.x, v.y, 0.0);
         let cap = |v: Vec3, m: f32| if v.length() > m { v.normalize_or_zero() * m } else { v };
         if self.hold > 0.0 && self.toppled < 0.0 && self.t >= self.drop + self.hold {
             self.toppled = 0.0;
@@ -1229,16 +1270,12 @@ impl Extra for Kneel {
             self.out.push("#say kneel toppling".into());
         }
         if self.toppled >= 0.0 {
-            // the strength goes: the muscles fade, the lift lets go, a lean takes her over
+            // the strength goes: the muscles fade, a gentle lean tips her over onto the floor
             self.toppled += dt;
             let f = (1.0 - self.toppled / 0.6).max(0.25);
             c.ch.set_stiffness(self.k.0 * f, self.k.1, "fb", None);
-            let lift = (1.0 - self.toppled / 0.3).max(0.0);
-            if lift > 0.0 {
-                c.out.force(0, Vec3::Z * (w * 0.4 * lift));
-            }
             if self.toppled < 0.35 {
-                c.out.force(CHEST, self.fall * (w * 0.2));
+                c.out.force(CHEST, self.fall * (w * 0.22));
             }
             return;
         }
@@ -1247,9 +1284,10 @@ impl Extra for Kneel {
         c.ch.set_stiffness(self.k.0, self.k.1, "fb", None);
         c.ch.set_stiffness(self.k.0 * 0.4, 1.0, "ua", None);  // her arms hang
         for i in 0..2 {
-            c.ch.eff[HIP[i]].desired[0] = (0.15 + 0.85 * self.sit) * e;
-            c.ch.eff[KNEE[i]].desired[0] = -0.35 - (1.35 + 0.65 * self.sit) * e;
-            c.ch.eff[ANKLE[i]].set_stiffness(2.0, 1.0, None);
+            // Deep knee bend so shins lay flat on the ground rather than propping on tiptoes
+            c.ch.eff[HIP[i]].desired[0] = (0.10 + 0.90 * self.sit) * e;
+            c.ch.eff[KNEE[i]].desired[0] = -0.45 - (1.75 + 0.45 * self.sit) * e;
+            c.ch.eff[ANKLE[i]].set_stiffness(1.5, 1.0, None);
         }
         for &j in &SPINE {
             c.ch.set_relative(j, 0, 0.25 * self.slump);
@@ -1257,16 +1295,43 @@ impl Extra for Kneel {
         for &j in &NECK {
             c.ch.set_relative(j, 0, 0.5 * self.slump);
         }
-        // the pelvis comes down to kneeling height above the local floor and stays there, over where her knees go
+        // Let real gravity drop her onto her knees and keep >= 60% of her body weight pressing shins into the floor.
         let stand_h = (self.z0 - self.floor_z).clamp(0.5, 1.5);
-        let hk = self.floor_z + stand_h * (0.58 - 0.22 * self.sit);
-        let h = self.z0 + (hk - self.z0) * e;
-        c.out.force(0, Vec3::Z * ((h - pelvis.m.d.z) * w * 8.0 - pelvis.v.z * w * 1.2).clamp(0.0, w * 0.95));
-        c.out.force(0, cap(flat3(self.anchor - pelvis.m.d) * (w * 3.0) - flat3(pelvis.v) * (w * 0.6), w * 0.3));
-        let over = flat3(pelvis.m.d) + front * (0.12 * self.slump);
-        c.out.force(CHEST, cap((over - flat3(chest.m.d)) * (w * 3.0) - flat3(chest.v) * (w * 0.6), w * 0.35));
-        let hc = pelvis.m.d.z + self.torso * (0.95 - 0.15 * self.slump);
-        c.out.force(CHEST, Vec3::Z * ((hc - chest.m.d.z) * w * 3.0 - chest.v.z * w * 0.4).clamp(0.0, w * 0.35));
+        let hk = self.floor_z + stand_h * (0.43 - 0.14 * self.sit);
+        let shins_grounded = c.b.doll.collided(&[2, 5]);
+        if !shins_grounded && u < 1.0 && pelvis.m.d.z > hk + 0.05 {
+            let damp = (-pelvis.v.z * w * 0.45).clamp(0.0, w * 0.35);
+            if damp > 0.0 {
+                c.out.force(0, Vec3::Z * damp);
+            }
+        } else {
+            // Floor-catch cushion ONLY when pelvis sags below kneeling height (0 force whenever above hk)
+            let lift = ((hk - pelvis.m.d.z) * w * 6.0 - pelvis.v.z * w * 0.9).clamp(0.0, w * 0.42);
+            if lift > 0.0 {
+                c.out.force(0, Vec3::Z * lift);
+            }
+        }
+        // Balance torso upright with PURE ROTATIONAL TORQUE (zero linear force -> zero horizontal skating!)
+        let spine_dir = (chest.m.d - pelvis.m.d).normalize_or_zero();
+        if spine_dir.length_squared() > 0.25 {
+            let want_up = (Vec3::Z + front * (0.28 * self.slump)).normalize_or_zero();
+            let err = spine_dir.cross(want_up);
+            let rel_w = chest.w - pelvis.w * 0.4;
+            let tq = cap(err * (w * 0.35) - rel_w * (w * 0.055), w * 0.32);
+            c.out.torque(CHEST, tq);
+            c.out.torque(0, tq * 0.45);
+        }
+        // Keep thighs upright over the planted knees via pure thigh torque (prevents rolling backward onto butt/back)
+        for &th in &[1usize, 4] {
+            let p = c.b.part(th);
+            let sh = c.b.part(th + 1);
+            let thigh_up = (pelvis.m.d - sh.m.d).normalize_or_zero();
+            let want_th = (Vec3::Z - front * (0.05 + 0.40 * self.sit)).normalize_or_zero();
+            let err = thigh_up.cross(want_th);
+            let gain = if shins_grounded { 0.12 } else { 0.08 };
+            let tq = cap(err * (w * gain) - p.w * (w * 0.018), w * gain);
+            c.out.torque(th, tq);
+        }
     }
 
     fn lines(&mut self) -> Vec<String> {
